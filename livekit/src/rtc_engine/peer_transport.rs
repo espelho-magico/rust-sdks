@@ -220,7 +220,12 @@ impl PeerTransport {
         let offer_sdp = offer.to_string();
         self.set_remote_description(offer).await?;
         let answer = self.peer_connection().create_answer(options).await?;
-        let answer = Self::munge_opus_nack_for_answer(&answer.to_string(), &offer_sdp)
+        let answer_sdp = answer.to_string();
+        let nack = Self::munge_opus_nack_for_answer(&answer_sdp, &offer_sdp);
+        let stereo =
+            Self::munge_stereo_for_answer(nack.as_deref().unwrap_or(&answer_sdp), &offer_sdp);
+        let answer = stereo
+            .or(nack)
             .and_then(|munged| Self::parse_munged(&munged, answer.sdp_type()))
             .unwrap_or(answer);
         self.peer_connection().set_local_description(answer.clone()).await?;
@@ -451,6 +456,58 @@ impl PeerTransport {
         Self::munge_opus_nack(answer, |section| {
             section.mid().is_some_and(|mid| nack_mids.contains(&mid))
         })
+    }
+
+    /// Adds `stereo=1` to the Opus fmtp of each audio section of a dual PC answer whose
+    /// counterpart in `offer` (matched by mid) has `sprop-stereo=1`, as the JS SDK does.
+    ///
+    /// The server offers a track with `sprop-stereo=1` only when it was published with
+    /// TF_STEREO. libwebrtc decodes stereo only when the local description asks for it with
+    /// `stereo=1`, and its answer never does, so without this a stereo track is heard as mono in
+    /// dual PC mode. In single PC mode the client offers, and its offer already has `stereo=1`.
+    fn munge_stereo_for_answer(answer: &str, offer: &str) -> Option<String> {
+        let offer_lines: Vec<&str> = offer.split_inclusive('\n').collect();
+        let stereo_mids: Vec<&str> = SdpSection::split(&offer_lines)
+            .filter(|section| {
+                section.is_audio()
+                    && section.opus_pts().any(|pt| {
+                        section.fmtp(pt).is_some_and(|params| fmtp_flag(params, "sprop-stereo"))
+                    })
+            })
+            .filter_map(SdpSection::mid)
+            .collect();
+        if stereo_mids.is_empty() {
+            return None;
+        }
+
+        let lines: Vec<&str> = answer.split_inclusive('\n').collect();
+        let mut munged = String::with_capacity(answer.len() + 16 * stereo_mids.len());
+        let mut changed = false;
+        for section in SdpSection::split(&lines) {
+            let wants_stereo =
+                section.is_audio() && section.mid().is_some_and(|mid| stereo_mids.contains(&mid));
+            let opus_pts: Vec<&str> =
+                if wants_stereo { section.opus_pts().collect() } else { Vec::new() };
+            for line in section.lines {
+                let body = line.trim_end_matches(['\r', '\n']);
+                let params = body
+                    .strip_prefix("a=fmtp:")
+                    .and_then(|rest| rest.split_once(' '))
+                    .filter(|(pt, _)| opus_pts.contains(pt))
+                    .map(|(_, params)| params);
+                match params {
+                    Some(params) if !fmtp_has(params, "stereo") => {
+                        munged.push_str(body);
+                        munged.push_str(";stereo=1");
+                        munged.push_str(&line[body.len()..]);
+                        changed = true;
+                    }
+                    _ => munged.push_str(line),
+                }
+            }
+        }
+
+        changed.then_some(munged)
     }
 
     /// Check if a codec string represents a video codec that should get start bitrate hint.
@@ -731,6 +788,26 @@ impl<'s, 'a> SdpSection<'s, 'a> {
             },
         )
     }
+
+    /// The parameters of the `a=fmtp` line of payload type `pt`.
+    fn fmtp(self, pt: &str) -> Option<&'a str> {
+        self.attributes().filter_map(|attribute| attribute.strip_prefix("fmtp:")).find_map(|fmtp| {
+            fmtp.split_once(' ').filter(|(fmtp_pt, _)| *fmtp_pt == pt).map(|(_, p)| p)
+        })
+    }
+}
+
+/// Whether the fmtp parameters have `key`, with any value. `stereo` does not match `sprop-stereo`.
+fn fmtp_has(params: &str, key: &str) -> bool {
+    params.split(';').any(|param| param.split('=').next().is_some_and(|k| k.trim() == key))
+}
+
+/// Whether the fmtp parameters have `key=1`.
+fn fmtp_flag(params: &str, key: &str) -> bool {
+    params
+        .split(';')
+        .filter_map(|param| param.split_once('='))
+        .any(|(k, v)| k.trim() == key && v.trim() == "1")
 }
 
 /// Returns the payload type of an `a=rtpmap` line for Opus, matching the name in any case.
@@ -1390,6 +1467,70 @@ a=rtpmap:0 PCMU/8000\r\n"
         let expected =
             sdp(&[audio_section("0", "recvonly", NACK), audio_section("1", "recvonly", "")]);
         assert_eq!(out, Some(expected));
+    }
+
+    /// An audio section with `fmtp` as the Opus parameters.
+    fn opus_section(mid: &str, direction: &str, fmtp: &str) -> String {
+        format!(
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111 63\r\n\
+a=mid:{mid}\r\n\
+a={direction}\r\n\
+a=rtpmap:111 opus/48000/2\r\n\
+a=fmtp:111 {fmtp}\r\n\
+a=rtpmap:63 red/48000/2\r\n\
+a=fmtp:63 111/111\r\n"
+        )
+    }
+
+    #[test]
+    fn answer_stereo_mirrors_offer_sprop_stereo_by_mid() {
+        let offer = sdp(&[
+            opus_section("0", "sendonly", "minptime=10;useinbandfec=1;sprop-stereo=1"),
+            opus_section("1", "sendonly", "minptime=10;useinbandfec=1"),
+            "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:2\r\na=rtpmap:96 VP8/90000\r\n".to_string(),
+        ]);
+        let answer = sdp(&[
+            opus_section("0", "recvonly", "minptime=10;useinbandfec=1"),
+            opus_section("1", "recvonly", "minptime=10;useinbandfec=1"),
+            "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:2\r\na=rtpmap:96 VP8/90000\r\n".to_string(),
+        ]);
+        let expected = sdp(&[
+            opus_section("0", "recvonly", "minptime=10;useinbandfec=1;stereo=1"),
+            opus_section("1", "recvonly", "minptime=10;useinbandfec=1"),
+            "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:2\r\na=rtpmap:96 VP8/90000\r\n".to_string(),
+        ]);
+        let out = PeerTransport::munge_stereo_for_answer(&answer, &offer);
+        assert_eq!(out.as_deref(), Some(expected.as_str()));
+        // Idempotent, and the red fmtp (63) is left alone.
+        assert_eq!(PeerTransport::munge_stereo_for_answer(&expected, &offer), None);
+    }
+
+    #[test]
+    fn answer_stereo_untouched_without_sprop_stereo() {
+        for fmtp in ["minptime=10;useinbandfec=1", "minptime=10;sprop-stereo=0", "stereo=1"] {
+            let offer = sdp(&[opus_section("0", "sendonly", fmtp)]);
+            let answer = sdp(&[opus_section("0", "recvonly", "minptime=10;useinbandfec=1")]);
+            assert_eq!(PeerTransport::munge_stereo_for_answer(&answer, &offer), None, "{fmtp}");
+        }
+        // An answer that already says stereo=0 keeps it: that is a choice, not a missing flag.
+        let offer = sdp(&[opus_section("0", "sendonly", "sprop-stereo=1")]);
+        let answer = sdp(&[opus_section("0", "recvonly", "minptime=10;stereo=0")]);
+        assert_eq!(PeerTransport::munge_stereo_for_answer(&answer, &offer), None);
+    }
+
+    /// The stereo munge composes with the NACK munge, as `create_anwser` chains them.
+    #[test]
+    fn answer_gets_nack_and_stereo() {
+        let offer = sdp(&[audio_section("0", "sendonly", NACK)
+            .replace("useinbandfec=1", "useinbandfec=1;sprop-stereo=1")]);
+        let answer = sdp(&[audio_section("0", "recvonly", "")]);
+        let nack = PeerTransport::munge_opus_nack_for_answer(&answer, &offer).unwrap();
+        let both = PeerTransport::munge_stereo_for_answer(&nack, &offer).unwrap();
+        assert_eq!(
+            both,
+            sdp(&[audio_section("0", "recvonly", NACK)
+                .replace("useinbandfec=1", "useinbandfec=1;stereo=1")])
+        );
     }
 
     #[test]

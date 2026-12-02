@@ -84,6 +84,21 @@ pub(crate) fn prepare_publish(
         req.audio_features.push(proto::AudioTrackFeature::TfPreconnectBuffer as i32);
     }
 
+    // A 2-channel source is published as stereo. Without TF_STEREO the server answers the
+    // publisher without stereo=1 (the Opus encoder may then downmix to mono) and offers the track
+    // to subscribers without sprop-stereo=1, so a subscriber that waits for it decodes mono, with
+    // identical L and R. Like the JS SDK, set the feature and the deprecated bool, for older
+    // servers (livekit/rust-sdks#1023).
+    if let LocalTrack::Audio(audio_track) = track {
+        if audio_track.rtc_source().num_channels() == 2 {
+            req.audio_features.push(proto::AudioTrackFeature::TfStereo as i32);
+            #[allow(deprecated)]
+            {
+                req.stereo = true;
+            }
+        }
+    }
+
     req.packet_trailer_features =
         options.frame_metadata_features.to_proto().into_iter().map(|f| f as i32).collect();
 
@@ -1290,5 +1305,35 @@ mod tests {
         };
 
         assert!(!needs_video_sender_transformer(&options, false));
+    }
+
+    /// The AddTrackRequest of an audio track with `channels` channels.
+    fn audio_request(channels: u32) -> proto::AddTrackRequest {
+        use libwebrtc::audio_source::{native::NativeAudioSource, AudioSourceOptions};
+
+        let source = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, channels, 100);
+        let track = LocalTrack::Audio(LocalAudioTrack::create_audio_track(
+            "audio",
+            RtcAudioSource::Native(source),
+        ));
+        let options = TrackPublishOptions { dtx: false, ..Default::default() };
+        prepare_publish(&track, &options, EncryptionType::None, None).0
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn two_channel_audio_is_published_as_stereo() {
+        let req = audio_request(2);
+        assert!(req.audio_features.contains(&(proto::AudioTrackFeature::TfStereo as i32)));
+        assert!(req.stereo);
+        assert!(req.disable_dtx);
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn mono_audio_is_not_flagged_stereo() {
+        let req = audio_request(1);
+        assert!(!req.audio_features.contains(&(proto::AudioTrackFeature::TfStereo as i32)));
+        assert!(!req.stereo);
     }
 }
