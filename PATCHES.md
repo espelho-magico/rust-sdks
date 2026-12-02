@@ -1,7 +1,7 @@
 # Remendos do Espelho Mágico
 
-Este é o fork `espelho-magico/rust-sdks` (ainda só a cópia de trabalho em `C:\dev\rust-sdks`, ramo
-`espelho`). A base é a tag `livekit/v0.12.1` (d3946c22), que tem as mesmas versões do crates.io:
+Este é o fork `espelho-magico/rust-sdks` (https://github.com/espelho-magico/rust-sdks), ramo `espelho`,
+e quem usa aponta o `[patch.crates-io]` para ele por `rev`. A base é a tag `livekit/v0.12.1` (d3946c22), que tem as mesmas versões do crates.io:
 `livekit` 0.12.1, `libwebrtc` 0.4.2, `webrtc-sys` 0.3.55, `webrtc-sys-build` 0.3.21, `livekit-api`
 0.11.0, `livekit-protocol` 0.9.0 e os outros do workspace. Por isso o `[patch.crates-io]` de quem usa
 pega direto.
