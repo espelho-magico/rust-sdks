@@ -24,6 +24,8 @@ use thiserror::Error;
 
 #[cfg(not(target_arch = "wasm32"))]
 use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
+#[cfg(not(target_arch = "wasm32"))]
+use libwebrtc::peer_connection_factory::VideoDecoderBackend;
 
 lazy_static! {
     static ref LK_RUNTIME: Mutex<LkRuntimeState> = Mutex::new(LkRuntimeState::default());
@@ -33,6 +35,8 @@ lazy_static! {
 struct LkRuntimeState {
     runtime: Weak<LkRuntime>,
     zero_playout_delay: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    video_decoder_backend: VideoDecoderBackend,
 }
 
 impl LkRuntimeState {
@@ -47,6 +51,20 @@ impl LkRuntimeState {
         self.zero_playout_delay = true;
         Ok(())
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_video_decoder_backend(
+        &mut self,
+        backend: VideoDecoderBackend,
+        active_runtime_backend: Option<VideoDecoderBackend>,
+    ) -> Result<(), VideoDecoderBackendLockedError> {
+        if active_runtime_backend.is_some_and(|active| active != backend) {
+            return Err(VideoDecoderBackendLockedError);
+        }
+
+        self.video_decoder_backend = backend;
+        Ok(())
+    }
 }
 
 /// Returned when zero playout delay is requested after the default WebRTC runtime is active.
@@ -54,9 +72,18 @@ impl LkRuntimeState {
 #[error("the WebRTC runtime is already initialized without zero playout delay")]
 pub struct WebRtcRuntimeInitializedError;
 
+/// Returned when another video decoder backend is requested while the WebRTC
+/// runtime is active: the backend is fixed when its peer connection factory is
+/// created.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[error("the WebRTC runtime is already initialized with another video decoder backend")]
+pub struct VideoDecoderBackendLockedError;
+
 pub struct LkRuntime {
     pc_factory: PeerConnectionFactory,
     zero_playout_delay: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    video_decoder_backend: VideoDecoderBackend,
 }
 
 impl Debug for LkRuntime {
@@ -73,6 +100,16 @@ impl LkRuntime {
         state.enable_zero_playout_delay(active_runtime_zero_playout_delay)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_video_decoder_backend(
+        backend: VideoDecoderBackend,
+    ) -> Result<(), VideoDecoderBackendLockedError> {
+        let mut state = LK_RUNTIME.lock();
+        let active_runtime_backend =
+            state.runtime.upgrade().map(|runtime| runtime.video_decoder_backend);
+        state.set_video_decoder_backend(backend, active_runtime_backend)
+    }
+
     pub fn instance() -> Arc<LkRuntime> {
         let mut state = LK_RUNTIME.lock();
         if let Some(lk_runtime) = state.runtime.upgrade() {
@@ -86,10 +123,26 @@ impl LkRuntime {
             // alongside WARP. Whether WARP actually engages is negotiated with
             // the server — it degrades to plain DTLS/SCTP if the peer opts out.
             #[cfg(not(target_arch = "wasm32"))]
-            let pc_factory = PeerConnectionFactory::with_options(zero_playout_delay, true);
+            let video_decoder_backend = state.video_decoder_backend;
+            #[cfg(not(target_arch = "wasm32"))]
+            let pc_factory = match video_decoder_backend {
+                VideoDecoderBackend::Auto => {
+                    PeerConnectionFactory::with_options(zero_playout_delay, true)
+                }
+                backend => PeerConnectionFactory::with_options_and_video_decoder_backend(
+                    zero_playout_delay,
+                    true,
+                    backend,
+                ),
+            };
             #[cfg(target_arch = "wasm32")]
             let pc_factory = PeerConnectionFactory::default();
-            let new_runtime = Arc::new(Self { pc_factory, zero_playout_delay });
+            let new_runtime = Arc::new(Self {
+                pc_factory,
+                zero_playout_delay,
+                #[cfg(not(target_arch = "wasm32"))]
+                video_decoder_backend,
+            });
             state.runtime = Arc::downgrade(&new_runtime);
             new_runtime
         }
@@ -324,6 +377,41 @@ impl LkRuntime {
 #[cfg(test)]
 mod tests {
     use super::{LkRuntimeState, WebRtcRuntimeInitializedError};
+    #[cfg(not(target_arch = "wasm32"))]
+    use super::{VideoDecoderBackend, VideoDecoderBackendLockedError};
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn video_decoder_backend_can_be_set_before_the_runtime_exists() {
+        let mut state = LkRuntimeState::default();
+        assert_eq!(state.video_decoder_backend, VideoDecoderBackend::Auto);
+
+        assert_eq!(state.set_video_decoder_backend(VideoDecoderBackend::PassThrough, None), Ok(()));
+        assert_eq!(state.video_decoder_backend, VideoDecoderBackend::PassThrough);
+        // Repeating the active backend is fine.
+        assert_eq!(
+            state.set_video_decoder_backend(
+                VideoDecoderBackend::PassThrough,
+                Some(VideoDecoderBackend::PassThrough)
+            ),
+            Ok(())
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn video_decoder_backend_rejects_a_change_on_an_active_runtime() {
+        let mut state = LkRuntimeState::default();
+
+        assert_eq!(
+            state.set_video_decoder_backend(
+                VideoDecoderBackend::PassThrough,
+                Some(VideoDecoderBackend::Auto)
+            ),
+            Err(VideoDecoderBackendLockedError)
+        );
+        assert_eq!(state.video_decoder_backend, VideoDecoderBackend::Auto);
+    }
 
     #[test]
     fn zero_playout_delay_can_be_enabled_early_and_repeated() {

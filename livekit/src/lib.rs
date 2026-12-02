@@ -34,6 +34,26 @@ pub mod webrtc {
     pub fn enable_zero_playout_delay() -> Result<(), WebRtcRuntimeInitializedError> {
         crate::rtc_engine::lk_runtime::LkRuntime::enable_zero_playout_delay()
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub use crate::rtc_engine::lk_runtime::VideoDecoderBackendLockedError;
+
+    /// Selects how the shared WebRTC runtime handles received video.
+    ///
+    /// With [`VideoDecoderBackend::PassThrough`](peer_connection_factory::VideoDecoderBackend::PassThrough),
+    /// remote video tracks are not decoded: read their access units with
+    /// [`NativeEncodedVideoStream`](video_stream::native::NativeEncodedVideoStream)
+    /// on [`RemoteVideoTrack::rtc_track`](crate::track::RemoteVideoTrack::rtc_track).
+    /// The backend is fixed when the runtime's peer connection factory is created,
+    /// so call this before creating local tracks or connecting a room. Setting the
+    /// active backend again is allowed; another one returns
+    /// [`VideoDecoderBackendLockedError`] while the runtime is active.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_video_decoder_backend(
+        backend: peer_connection_factory::VideoDecoderBackend,
+    ) -> Result<(), VideoDecoderBackendLockedError> {
+        crate::rtc_engine::lk_runtime::LkRuntime::set_video_decoder_backend(backend)
+    }
 }
 
 pub use room::*;

@@ -95,6 +95,11 @@ pub mod ffi {
         fn create_peer_connection_factory_with_video_decoder_backend(
             backend: VideoDecoderBackend,
         ) -> SharedPtr<PeerConnectionFactory>;
+        fn create_peer_connection_factory_with_options_and_video_decoder_backend(
+            zero_playout_delay: bool,
+            enable_warp: bool,
+            backend: VideoDecoderBackend,
+        ) -> SharedPtr<PeerConnectionFactory>;
         fn create_peer_connection_factory_with_options(
             zero_playout_delay: bool,
             enable_warp: bool,
