@@ -16,6 +16,7 @@ O código dos remendos fica em inglês, como o resto do repositório, para volta
 | 3 | Decodificador de passagem | [livekit/rust-sdks#1515](https://github.com/livekit/rust-sdks/pull/1515) (issue #1514), `refs/pull/1515/head` em f9a4ee1d | "Remendo 3: decodificador de passagem" |
 | 3b | O `Room` usa a fábrica de passagem | Nosso (o PR não liga a fábrica ao `Room`; um comentário no PR pede isso) | "Remendo 3b: o Room escolhe o decodificador" |
 | 3c | `set_configuration` mantém o pre-render da criação | Nosso: corrige o PR (sem isto, o `Room` com a passagem não conecta); vale levar para o #1515 | "Remendo 3c: set_configuration mantém o pre-render da criação" |
+| 4 | Os nomes do `totalFreezesDuration` e do `totalPausesDuration` nas estatísticas | Nosso (achado na P1 do app, 02/12/2026); um PR para cima depois | "Remendo 4: os nomes do totalFreezesDuration e do totalPausesDuration" |
 
 ## 3. Decodificador de passagem (PR #1515)
 
@@ -121,3 +122,13 @@ de recebimento): o relógio que vale é o `rtp_timestamp`.
 3. `git cherry-pick` do 3b e do 3c (o 3c sai quando o PR corrigir o `set_configuration`).
 4. Conferir que as versões batem com as do crates.io (os `Cargo.toml` do workspace) e rodar as provas
    P1 a P5 de novo.
+
+## 4. Os nomes do `totalFreezesDuration` e do `totalPausesDuration`
+
+**O que faz.** O `InboundRtpStreamStats` lê os campos pelo camelCase do nome (`total_freeze_duration`
+vira `totalFreezeDuration`), mas o libwebrtc, como a especificação do W3C, escreve no plural:
+`totalFreezesDuration` e `totalPausesDuration`. Sem o `#[serde(rename)]`, os dois saem sempre 0. O
+`livekit-telemetry` deste mesmo repositório já lê os nomes certos. Um teste em `libwebrtc/src/stats.rs`
+confere os dois.
+
+**Por que importa:** a régua da P1 do app mede o tempo das travadas por esse campo.

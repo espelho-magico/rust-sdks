@@ -360,8 +360,13 @@ pub mod dictionaries {
         pub total_inter_frame_delay: f64,
         pub total_squared_inter_frame_delay: f64,
         pub pause_count: u32,
+        // libwebrtc (and the W3C spec) spell these two in the plural, "totalPausesDuration" and
+        // "totalFreezesDuration"; the camelCase of the field names misses the "s", so they always
+        // read 0 without the renames.
+        #[serde(rename = "totalPausesDuration")]
         pub total_pause_duration: f64,
         pub freeze_count: u32,
+        #[serde(rename = "totalFreezesDuration")]
         pub total_freeze_duration: f64,
         pub last_packet_received_timestamp: f64,
         pub header_bytes_received: u64,
@@ -623,5 +628,21 @@ pub mod dictionaries {
         pub id: String,
         pub stream_identifier: String,
         // pub timestamp: i64,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dictionaries::InboundRtpStreamStats;
+
+    #[test]
+    fn inbound_reads_freeze_and_pause_durations() {
+        // The keys as libwebrtc's RTCInboundRtpStreamStats writes them.
+        let json = r#"{"freezeCount": 2, "totalFreezesDuration": 1.25, "pauseCount": 1, "totalPausesDuration": 3.5}"#;
+        let stats: InboundRtpStreamStats = serde_json::from_str(json).unwrap();
+        assert_eq!(stats.freeze_count, 2);
+        assert_eq!(stats.total_freeze_duration, 1.25);
+        assert_eq!(stats.pause_count, 1);
+        assert_eq!(stats.total_pause_duration, 3.5);
     }
 }
