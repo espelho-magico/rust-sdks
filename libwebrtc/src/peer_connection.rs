@@ -398,4 +398,65 @@ mod tests {
         alice.close();
         bob.close();
     }
+
+    /// The port allocator never listens on TCP: a listening socket makes the Windows Firewall
+    /// ask the user whether the app may accept connections, and nobody connects to a client.
+    /// The TCP host candidates are active only (RFC 6544: port 9), as in Chromium, whose
+    /// `P2PPortAllocator` turns listening off. A passive candidate means a listening socket.
+    #[tokio::test]
+    async fn tcp_candidates_never_listen() {
+        let _ = env_logger::builder().is_test(true).try_init();
+
+        let factory = PeerConnectionFactory::default();
+        let config = RtcConfiguration {
+            ice_servers: vec![],
+            continual_gathering_policy: ContinualGatheringPolicy::GatherOnce,
+            ice_transport_type: IceTransportsType::All,
+            enable_sctp_snap: false,
+            prerenderer_smoothing: None,
+        };
+        let pc = factory.create_peer_connection(config).unwrap();
+
+        let (ice_tx, mut ice_rx) = mpsc::unbounded_channel::<Option<IceCandidate>>();
+        let complete_tx = ice_tx.clone();
+        pc.on_ice_candidate(Some(Box::new(move |candidate| {
+            let _ = ice_tx.send(Some(candidate));
+        })));
+        pc.on_ice_gathering_state_change(Some(Box::new(move |state| {
+            if state == IceGatheringState::Complete {
+                let _ = complete_tx.send(None);
+            }
+        })));
+
+        let _dc = pc.create_data_channel("test_dc", DataChannelInit::default()).unwrap();
+        let offer = pc.create_offer(OfferOptions::default()).await.unwrap();
+        pc.set_local_description(offer).await.unwrap();
+
+        let mut candidates = Vec::new();
+        let gathering = async {
+            while let Some(Some(candidate)) = ice_rx.recv().await {
+                candidates.push(candidate.candidate());
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), gathering)
+            .await
+            .expect("ICE gathering did not complete");
+        pc.close();
+
+        if candidates.is_empty() {
+            // No usable network interface (loopback is ignored): nothing to check.
+            eprintln!("no ICE candidate gathered; skipping");
+            return;
+        }
+        // "candidate:<foundation> <component> <protocol> <priority> <ip> <port> typ ..."
+        let tcp: Vec<&String> = candidates
+            .iter()
+            .filter(|c| c.split_whitespace().nth(2).is_some_and(|p| p.eq_ignore_ascii_case("tcp")))
+            .collect();
+        assert!(!tcp.is_empty(), "no TCP host candidate among {candidates:?}");
+        for candidate in tcp {
+            assert!(candidate.contains("tcptype active"), "listening TCP candidate: {candidate}");
+            assert_eq!(candidate.split_whitespace().nth(5), Some("9"), "{candidate}");
+        }
+    }
 }

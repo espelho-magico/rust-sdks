@@ -66,6 +66,44 @@ webrtc::PeerConnectionInterface::RTCConfiguration to_native_rtc_configuration(
   return rtc_config;
 }
 
+std::string describe_ice_configuration(
+    const webrtc::PeerConnectionInterface::RTCConfiguration& config) {
+  std::string out = "ICE transport type ";
+  switch (config.type) {
+    case webrtc::PeerConnectionInterface::kNone:
+      out += "none";
+      break;
+    case webrtc::PeerConnectionInterface::kRelay:
+      out += "relay";
+      break;
+    case webrtc::PeerConnectionInterface::kNoHost:
+      out += "nohost";
+      break;
+    case webrtc::PeerConnectionInterface::kAll:
+      out += "all";
+      break;
+  }
+  out += ", " + std::to_string(config.servers.size()) + " ICE servers [";
+  bool first = true;
+  for (const auto& server : config.servers) {
+    std::vector<std::string> urls = server.urls;
+    if (!server.uri.empty()) {
+      urls.insert(urls.begin(), server.uri);
+    }
+    for (const auto& url : urls) {
+      out += first ? "" : "; ";
+      out += url;
+      // Never the username or the credential itself: only whether there is one.
+      if (!server.username.empty() || !server.password.empty()) {
+        out += " (credential)";
+      }
+      first = false;
+    }
+  }
+  out += "]";
+  return out;
+}
+
 inline webrtc::PeerConnectionInterface::RTCOfferAnswerOptions
 to_native_offer_answer_options(const RtcOfferAnswerOptions& options) {
   webrtc::PeerConnectionInterface::RTCOfferAnswerOptions rtc_options;
@@ -95,8 +133,10 @@ PeerConnection::~PeerConnection() {
 }
 
 bool PeerConnection::Initialize(
-    webrtc::PeerConnectionInterface::RTCConfiguration config) {
+    webrtc::PeerConnectionInterface::RTCConfiguration config,
+    std::unique_ptr<webrtc::PortAllocator> allocator) {
   webrtc::PeerConnectionDependencies deps{this};
+  deps.allocator = std::move(allocator);
   auto result =
       pc_factory_->CreatePeerConnectionOrError(config, std::move(deps));
 
@@ -123,6 +163,8 @@ void PeerConnection::set_configuration(RtcConfiguration config) const {
     rtc_config.set_prerenderer_smoothing(
         peer_connection_->GetConfiguration().prerenderer_smoothing());
   }
+  RTC_LOG(LS_INFO) << "PeerConnection::set_configuration: "
+                   << describe_ice_configuration(rtc_config);
   auto result = peer_connection_->SetConfiguration(rtc_config);
 
   if (!result.ok()) {

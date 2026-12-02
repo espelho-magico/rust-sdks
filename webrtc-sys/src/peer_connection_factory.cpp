@@ -43,6 +43,9 @@
 #include "livekit/video_decoder_factory.h"
 #include "livekit/video_encoder_factory.h"
 #include "livekit/webrtc.h"
+#include "p2p/base/basic_packet_socket_factory.h"
+#include "p2p/client/basic_port_allocator.h"
+#include "rtc_base/network.h"
 #include "rtc_base/thread.h"
 #include "webrtc-sys/src/peer_connection.rs.h"
 #include "webrtc-sys/src/peer_connection_factory.rs.h"
@@ -176,6 +179,20 @@ PeerConnectionFactory::PeerConnectionFactory(
   dependencies.event_log_factory = std::make_unique<webrtc::RtcEventLogFactory>();
   dependencies.env = env_;
 
+  // The same network manager and packet socket factory the connection context
+  // would create by default, created here so create_peer_connection can build
+  // each PeerConnection's port allocator on them (the context keeps them
+  // private). The context owns them.
+  auto network_manager = std::make_unique<webrtc::BasicNetworkManager>(
+      env_, dependencies.socket_factory);
+  network_manager_ = network_manager.get();
+  dependencies.network_manager = std::move(network_manager);
+  auto packet_socket_factory =
+      std::make_unique<webrtc::BasicPacketSocketFactory>(
+          dependencies.socket_factory);
+  packet_socket_factory_ = packet_socket_factory.get();
+  dependencies.packet_socket_factory = std::move(packet_socket_factory);
+
   if (zero_playout_delay) {
     RTC_LOG(LS_INFO) << "WebRTC zero playout delay enabled with field trial: "
                      << kForcePlayoutDelayFieldTrial;
@@ -244,7 +261,28 @@ std::shared_ptr<PeerConnection> PeerConnectionFactory::create_peer_connection(
     rtc_config.set_prerenderer_smoothing(false);
   }
 
-  if (!pc->Initialize(rtc_config)) {
+  // A port allocator that never listens on TCP, as Chromium's
+  // (P2PPortAllocator calls set_allow_tcp_listen(false)). libwebrtc's default
+  // one opens a listening TCP socket on every network for passive ICE-TCP
+  // candidates; on Windows the first listen() makes the Firewall ask the user,
+  // mid-session, whether the app may accept connections. Nobody connects to a
+  // client: the TCP candidates stay, active only (outgoing ICE-TCP to the
+  // server), and TURN over TCP/TLS is outgoing too. The rest is what
+  // CreatePeerConnectionOrError does for its default allocator, which it skips
+  // when one is given.
+  auto allocator = std::make_unique<webrtc::BasicPortAllocator>(
+      env_, network_manager_, packet_socket_factory_,
+      rtc_config.turn_customizer);
+  allocator->SetPortRange(rtc_config.port_allocator_config.min_port,
+                          rtc_config.port_allocator_config.max_port);
+  allocator->set_flags(rtc_config.port_allocator_config.flags);
+  allocator->set_allow_tcp_listen(false);
+
+  RTC_LOG(LS_INFO) << "PeerConnectionFactory::create_peer_connection: "
+                   << describe_ice_configuration(rtc_config)
+                   << ", TCP listen off";
+
+  if (!pc->Initialize(rtc_config, std::move(allocator))) {
     throw BridgeException(serialize_error(to_error(webrtc::RTCError(
         webrtc::RTCErrorType::INTERNAL_ERROR, "failed to initialize pc"))));
   }

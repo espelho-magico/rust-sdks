@@ -100,6 +100,11 @@ class PeerConnectionFactory {
   // Not owned: the media engine inside peer_factory_ owns it, so it lives as
   // long as peer_factory_ does.
   const VideoEncoderFactory* video_encoder_factory_ = nullptr;
+  // Not owned: handed to the factory's connection context, which owns them
+  // and outlives every PeerConnection (each one keeps a reference to it). The
+  // port allocator of each PeerConnection is built on them.
+  webrtc::NetworkManager* network_manager_ = nullptr;
+  webrtc::PacketSocketFactory* packet_socket_factory_ = nullptr;
   webrtc::Environment env_;
   const VideoDecoderBackend video_decoder_backend_;
 };

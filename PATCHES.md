@@ -17,6 +17,7 @@ O código dos remendos fica em inglês, como o resto do repositório, para volta
 | 3b | O `Room` usa a fábrica de passagem | Nosso (o PR não liga a fábrica ao `Room`; um comentário no PR pede isso) | "Remendo 3b: o Room escolhe o decodificador" |
 | 3c | `set_configuration` mantém o pre-render da criação | Nosso: corrige o PR (sem isto, o `Room` com a passagem não conecta); vale levar para o #1515 | "Remendo 3c: set_configuration mantém o pre-render da criação" |
 | 4 | Os nomes do `totalFreezesDuration` e do `totalPausesDuration` nas estatísticas | Nosso (achado na P1 do app, 02/12/2026); um PR para cima depois | "Remendo 4: os nomes do totalFreezesDuration e do totalPausesDuration" |
+| 2 | Sem porta TCP escutando (`set_allow_tcp_listen(false)`) | Nosso, como o Chromium faz (`P2PPortAllocator`); um PR para cima depois, como opção | "Remendo 2: o alocador de portas não escuta TCP" |
 
 ## 3. Decodificador de passagem (PR #1515)
 
@@ -132,3 +133,43 @@ vira `totalFreezeDuration`), mas o libwebrtc, como a especificação do W3C, esc
 confere os dois.
 
 **Por que importa:** a régua da P1 do app mede o tempo das travadas por esse campo.
+
+## 2. Sem porta TCP escutando
+
+**O problema.** O alocador de portas padrão do libwebrtc abre, em cada rede, uma porta TCP escutando (o
+candidato `tcptype passive` do ICE-TCP). No Windows, o primeiro `listen()` de um programa faz o Firewall
+perguntar se ele pode receber conexões, no meio da live. Ninguém se conecta a um cliente: só o servidor
+recebe. O motor C++ de hoje troca o `listen` dentro do `livekit_ffi.dll` (`sem_portas_de_entrada`, no
+`main.cpp` do motor); este remendo faz o mesmo no SDK, sem mexer na tabela de importação.
+
+**A correção** (`webrtc-sys`, como o Chromium, cujo `P2PPortAllocator` chama `set_allow_tcp_listen(false)`):
+- `PeerConnectionFactory` cria o `BasicNetworkManager` e o `BasicPacketSocketFactory` que o contexto da
+  fábrica criaria sozinho, entrega os dois a ele (que fica dono) e guarda os ponteiros.
+- `create_peer_connection` monta, para cada conexão, um `BasicPortAllocator` sobre eles, com
+  `set_allow_tcp_listen(false)`, e o passa em `PeerConnectionDependencies::allocator`. O resto é o que o
+  `CreatePeerConnectionOrError` faz com o alocador padrão e pula quando recebe um: `SetPortRange` e
+  `set_flags` da configuração (as flags do `InitializePortAllocator_n` valem para os dois).
+- Os candidatos TCP continuam, só ativos (porta 9, RFC 6544): o ICE-TCP de saída até o servidor e o TURN
+  por TCP e TLS seguem iguais.
+- **O registro:** a configuração do ICE que vai ao WebRTC sai no log (INFO do libwebrtc, que chega como
+  `debug` no alvo `libwebrtc`), com o tipo de transporte e as URLs, nunca o usuário nem a credencial:
+  `PeerConnectionFactory::create_peer_connection: ICE transport type all, 2 ICE servers [...], TCP listen off`
+  e `PeerConnection::set_configuration: ...`.
+
+**O teste:** `libwebrtc/src/peer_connection.rs`, `tcp_candidates_never_listen`: uma conexão sozinha junta
+os candidatos e nenhum TCP pode ser `tcptype passive`. Antes do remendo, ele falha (um `tcptype passive`
+na porta 54841). Os 184 testes de unidade do `webrtc-sys`, do `libwebrtc` e do `livekit` passam no Windows.
+
+**O que a prova mostrou** (`app-rust/provas/p4-rede`, 02/12/2026): sem o remendo, cada processo deixa 5
+portas TCP escutando (uma por rede) sempre que o WebRTC chega à fase do TCP: no relay em UDP, no relay em
+TLS, no ICE-TCP e numa conexão sem servidor. Num direto em que o UDP conecta em menos de uns 100 ms, a fase
+nem começa, e a porta não abre: é uma corrida, e por isso o aviso aparece só às vezes. Com o remendo, 0
+portas escutando em todos os caminhos, e os quatro conectam e levam vídeo (direto em UDP, ICE-TCP de saída
+até a 7881, relay em UDP e relay em TLS na 443).
+
+**Como refazer sobre uma base nova:** `git cherry-pick` deste commit. Ele só entra em conflito se o
+`create_peer_connection` ou o `Initialize` do `webrtc-sys` mudarem em cima, ou se o
+`CreatePeerConnectionOrError` do libwebrtc passar a fazer mais coisa com o alocador padrão (conferir no
+`pc/peer_connection_factory.cc` da versão nova).
+
+**Para cima:** como PR, o certo é uma opção (`RtcConfiguration`, ou na fábrica), com o padrão de hoje.

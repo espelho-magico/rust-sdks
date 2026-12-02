@@ -42,6 +42,11 @@ namespace livekit_ffi {
 webrtc::PeerConnectionInterface::RTCConfiguration to_native_rtc_configuration(
     RtcConfiguration config);
 
+// The ICE part of a configuration for the log: the transport type and every
+// server URL, without usernames or credentials (only whether there is one).
+std::string describe_ice_configuration(
+    const webrtc::PeerConnectionInterface::RTCConfiguration& config);
+
 class PeerConnectionObserverWrapper;
 
 class PeerConnection : webrtc::PeerConnectionObserver {
@@ -53,7 +58,8 @@ class PeerConnection : webrtc::PeerConnectionObserver {
 
   ~PeerConnection();
 
-  bool Initialize(webrtc::PeerConnectionInterface::RTCConfiguration config);
+  bool Initialize(webrtc::PeerConnectionInterface::RTCConfiguration config,
+                  std::unique_ptr<webrtc::PortAllocator> allocator);
 
   void set_configuration(RtcConfiguration config) const;
 
