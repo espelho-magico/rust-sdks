@@ -110,8 +110,20 @@ bool PeerConnection::Initialize(
 }
 
 void PeerConnection::set_configuration(RtcConfiguration config) const {
-  auto result =
-      peer_connection_->SetConfiguration(to_native_rtc_configuration(config));
+  webrtc::PeerConnectionInterface::RTCConfiguration rtc_config =
+      to_native_rtc_configuration(config);
+  // Pre-render smoothing is fixed when the connection is created: libwebrtc's
+  // SetConfiguration rejects a configuration whose media config differs from
+  // the current one (INVALID_MODIFICATION). A pass-through factory turns it off
+  // at creation when the configuration leaves it unset, so unset here means
+  // "keep the current value". Without this, the first set_configuration on a
+  // pass-through connection (the livekit crate calls it while joining) asked
+  // for the default (on) and failed.
+  if (config.prerenderer_smoothing == PrerendererSmoothing::Default) {
+    rtc_config.set_prerenderer_smoothing(
+        peer_connection_->GetConfiguration().prerenderer_smoothing());
+  }
+  auto result = peer_connection_->SetConfiguration(rtc_config);
 
   if (!result.ok()) {
     throw BridgeException(serialize_error(to_error(result)));
