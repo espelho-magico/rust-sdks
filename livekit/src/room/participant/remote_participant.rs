@@ -246,6 +246,19 @@ impl RemoteParticipant {
         }
     }
 
+    /// The server could not subscribe to one of our tracks (`SubscriptionResponse`).
+    pub(crate) fn subscription_failed(&self, sid: TrackSid, error: proto::SubscriptionError) {
+        let closed = self.remote.closed.lock();
+        if *closed {
+            return;
+        }
+        if let Some(track_subscription_failed) =
+            self.remote.events.track_subscription_failed.lock().as_ref()
+        {
+            track_subscription_failed(self.clone(), sid, TrackError::SubscriptionFailed(error));
+        }
+    }
+
     pub(crate) fn unpublish_track(&self, sid: &TrackSid) {
         let closed = self.remote.closed.lock();
         if *closed {

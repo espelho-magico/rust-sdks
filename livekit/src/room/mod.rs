@@ -35,8 +35,8 @@ use livekit_signaling::{
     SignalOptions, SignalSdkOptions, CLIENT_PROTOCOL_DEFAULT, SIGNAL_CONNECT_TIMEOUT,
 };
 use parking_lot::{Mutex, RwLock};
-pub use proto::DisconnectReason;
 use proto::SignalTarget;
+pub use proto::{DisconnectReason, SubscriptionError};
 use std::{
     collections::{HashMap, HashSet},
     fmt::Debug,
@@ -1326,6 +1326,9 @@ impl RoomSession {
             EngineEvent::SubscribedQualityUpdate { update } => {
                 self.handle_publication_event(PublicationEvent::QualityUpdate { update });
             }
+            EngineEvent::SubscriptionResponse { response } => {
+                self.handle_subscription_response(response);
+            }
             EngineEvent::RefreshPublishingLayers => {
                 if self.options.dynacast {
                     for publication in self.local_participant.track_publications().values() {
@@ -2270,6 +2273,25 @@ impl RoomSession {
         }
 
         log::warn!("Track not found in mute request: {}", sid_for_log);
+    }
+
+    /// The server could not subscribe us to a remote track (an unsupported codec, a track that is
+    /// gone). Like the JS SDK, only a track whose publication we know is reported.
+    fn handle_subscription_response(&self, response: proto::SubscriptionResponse) {
+        let error = response.err();
+        let Ok(track_sid) = TrackSid::try_from(response.track_sid) else {
+            return;
+        };
+        let participant = self
+            .remote_participants
+            .read()
+            .values()
+            .find(|p| p.get_track_publication(&track_sid).is_some())
+            .cloned();
+        match participant {
+            Some(participant) => participant.subscription_failed(track_sid, error),
+            None => log::debug!("subscription response for an unknown track {}", track_sid),
+        }
     }
 
     #[allow(deprecated)]

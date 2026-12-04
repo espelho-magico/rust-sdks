@@ -19,6 +19,7 @@ O código dos remendos fica em inglês, como o resto do repositório, para volta
 | 3b | O `Room` usa a fábrica de passagem | Nosso (o PR não liga a fábrica ao `Room`; um comentário no PR pede isso) | "Remendo 3b: o Room escolhe o decodificador" |
 | 3c | `set_configuration` mantém o pre-render da criação | Nosso: corrige o PR (sem isto, o `Room` com a passagem não conecta); vale levar para o #1515 | "Remendo 3c: set_configuration mantém o pre-render da criação" |
 | 4 | Os nomes do `totalFreezesDuration` e do `totalPausesDuration` nas estatísticas | Nosso (achado na P1 do app, 02/12/2026); um PR para cima depois | "Remendo 4: os nomes do totalFreezesDuration e do totalPausesDuration" |
+| 5 | O erro da assinatura: o `SubscriptionResponse` do servidor vira o `RoomEvent::TrackSubscriptionFailed`, com o motivo | Nosso (a F3.1 do app, 04/12/2026), como o `handleSubscriptionError` do SDK em JavaScript; um PR para cima depois | "Remendo 5: o SubscriptionResponse vira o TrackSubscriptionFailed" |
 
 ## 1. O estéreo (PR #1023)
 
@@ -216,3 +217,37 @@ vira `totalFreezeDuration`), mas o libwebrtc, como a especificação do W3C, esc
 confere os dois.
 
 **Por que importa:** a régua da P1 do app mede o tempo das travadas por esse campo.
+
+## 5. O erro da assinatura (`SubscriptionResponse`)
+
+**O problema.** Quando o servidor não consegue assinar uma trilha para o cliente, ele responde com o
+`SubscriptionResponse`, com o motivo: `SE_CODEC_UNSUPPORTED` (o cliente não recebe o codec), `SE_TRACK_NOTFOUND`
+(a trilha não existe mais no servidor, depois de 1 min tentando: o `notFoundTimeout` do livekit-server) ou
+`SE_UNKNOWN`. O SDK em Rust caía no `_ => {}` do `on_signal_event`, e o app nunca sabia por que a trilha não
+chegou. O SDK em JavaScript (o `livekit-client` 2.23) avisa: `RoomEvent.TrackSubscriptionFailed` com o
+`SubscriptionError`, e o app de hoje manda um relatório com o nome dele.
+
+**O que mudou** (no crate `livekit`, o mesmo caminho do `SubscribedQualityUpdate`):
+- `rtc_session.rs`: o `SubscriptionResponse` vira o `SessionEvent::SubscriptionResponse`, que o `rtc_engine`
+  passa como o `EngineEvent::SubscriptionResponse`;
+- `room/mod.rs` (`handle_subscription_response`): acha o participante remoto que publicou a trilha e manda
+  o `RoomEvent::TrackSubscriptionFailed` de sempre, pelo `RemoteParticipant::subscription_failed`. Como no
+  SDK em JavaScript, uma trilha que nenhum participante publicou é ignorada (fica só no log, em `debug`);
+- `track/mod.rs`: o `TrackError::SubscriptionFailed(SubscriptionError)`, com o texto
+  `server could not subscribe to track: SE_TRACK_NOTFOUND` (o nome do protocolo). O enum do protocolo sai
+  como `livekit::SubscriptionError`, como o `livekit::DisconnectReason`. O `TrackNotFound` de antes (a mídia
+  que chega sem a publicação) continua igual.
+
+**O teste** (`livekit/src/room/lifecycle_tests.rs`, `subscription_response_fails_published_track`, com o
+`__lk-e2e-test` e um servidor, como os outros dali): um participante de mentira com uma trilha, um
+`SubscriptionResponse` de uma trilha que ninguém publicou (nada acontece) e um da trilha dele (o
+`TrackSubscriptionFailed` com o `SE_CODEC_UNSUPPORTED`, na ordem).
+
+**O que a prova mostrou** (04/12/2026, `app-rust/crates/sala/examples/sala_real.rs`, cenário `trilha-falhou`,
+no servidor próprio): o sinal passa por um repetidor local que conta ao cliente de um motor que o servidor não
+tem; o cliente assina a trilha dele, o servidor de verdade desiste dela e manda o `SubscriptionResponse`
+62,9 s depois (o `notFoundTimeout` de 1 min do livekit-server, mais o passo da reconciliação), e o evento
+chega com o `SE_TRACK_NOTFOUND`. O app manda o mesmo relatório do Electron.
+
+**Quando sai:** quando o SDK de cima ler o `SubscriptionResponse`. O PR é nosso (pede o OK do dono: é
+público).

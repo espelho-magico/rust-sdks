@@ -141,3 +141,41 @@ async fn update_after_remote_map_drain_releases_participant() {
     while events.try_recv().is_ok() {}
     assert_released(&[&session_dropped, &participant_dropped, &original_dropped]).await;
 }
+
+/// A `SubscriptionResponse` error reaches the app as `TrackSubscriptionFailed` with the server's
+/// reason, and, like the JS SDK, only for a track a remote participant published.
+#[tokio::test]
+async fn subscription_response_fails_published_track() {
+    let (room, mut events) = test_room().await;
+    room.inner.handle_participant_update(vec![remote_info()]);
+    room.inner.handle_subscription_response(proto::SubscriptionResponse {
+        track_sid: "TR_unknown".into(),
+        err: proto::SubscriptionError::SeTrackNotfound as i32,
+    });
+    room.inner.handle_subscription_response(proto::SubscriptionResponse {
+        track_sid: "TR_video".into(),
+        err: proto::SubscriptionError::SeCodecUnsupported as i32,
+    });
+
+    // Events keep their order, so the first failure must be the published track's.
+    let (participant, track_sid, error) = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match events.recv().await.expect("room events ended") {
+                RoomEvent::TrackSubscriptionFailed { participant, track_sid, error } => {
+                    break (participant, track_sid, error)
+                }
+                _ => continue,
+            }
+        }
+    })
+    .await
+    .expect("no TrackSubscriptionFailed");
+    assert_eq!(participant.identity().as_str(), "remote");
+    assert_eq!(track_sid.as_str(), "TR_video");
+    assert!(matches!(
+        error,
+        track::TrackError::SubscriptionFailed(proto::SubscriptionError::SeCodecUnsupported)
+    ));
+    assert_eq!(error.to_string(), "server could not subscribe to track: SE_CODEC_UNSUPPORTED");
+    room.close().await.unwrap();
+}

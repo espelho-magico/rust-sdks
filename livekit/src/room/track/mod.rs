@@ -44,6 +44,9 @@ pub use video_track::*;
 pub enum TrackError {
     #[error("could not find published track with sid: {0:?}")]
     TrackNotFound(TrackSid),
+    /// The server could not subscribe to the track (`SubscriptionResponse`).
+    #[error("server could not subscribe to track: {}", .0.as_str_name())]
+    SubscriptionFailed(proto::SubscriptionError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

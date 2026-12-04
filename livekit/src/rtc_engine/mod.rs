@@ -244,6 +244,10 @@ pub enum EngineEvent {
     SubscribedQualityUpdate {
         update: proto::SubscribedQualityUpdate,
     },
+    /// The server could not subscribe us to a remote track.
+    SubscriptionResponse {
+        response: proto::SubscriptionResponse,
+    },
     /// A publisher answer was applied; dynacast layers must be re-applied.
     RefreshPublishingLayers,
     LocalDataTrackInput(dt::local::InputEvent),
@@ -843,6 +847,9 @@ impl EngineInner {
             }
             SessionEvent::SubscribedQualityUpdate { update } => {
                 let _ = self.engine_tx.send(EngineEvent::SubscribedQualityUpdate { update });
+            }
+            SessionEvent::SubscriptionResponse { response } => {
+                let _ = self.engine_tx.send(EngineEvent::SubscriptionResponse { response });
             }
             SessionEvent::RefreshPublishingLayers => {
                 let _ = self.engine_tx.send(EngineEvent::RefreshPublishingLayers);
