@@ -117,13 +117,23 @@ class SyntheticAudioDevice : public webrtc::AudioDeviceModule {
   int32_t SetObserver(webrtc::AudioDeviceObserver* sink) override;
 
  private:
+  // Posts UpdatePumpTask() to audio_queue_. Requires mutex_ held.
+  void PostPumpUpdateLocked() RTC_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  // Runs on audio_queue_: starts the 10 ms pumping task if playout is on and
+  // it is not running, stops it if playout is off. Idempotent, so any number
+  // of StartPlayout/StopPlayout calls leave at most one task, in the state of
+  // the last call.
+  void UpdatePumpTask();
+
   mutable webrtc::Mutex mutex_;
   std::vector<int16_t> data_;
   std::unique_ptr<webrtc::TaskQueueBase, webrtc::TaskQueueDeleter> audio_queue_;
+  // Only touched on audio_queue_ (RepeatingTaskHandle::Stop and Running must
+  // be called on the queue the task runs on).
   webrtc::RepeatingTaskHandle audio_task_;
-  webrtc::AudioTransport* audio_transport_;
+  webrtc::AudioTransport* audio_transport_ RTC_GUARDED_BY(mutex_) = nullptr;
   const webrtc::Environment& env_;
-  bool playing_{false};
-  bool initialized_{false};
+  bool playing_ RTC_GUARDED_BY(mutex_) = false;
+  bool initialized_ RTC_GUARDED_BY(mutex_) = false;
 };
 }  // namespace livekit_ffi

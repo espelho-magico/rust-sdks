@@ -20,6 +20,7 @@ O código dos remendos fica em inglês, como o resto do repositório, para volta
 | 3c | `set_configuration` mantém o pre-render da criação | Nosso: corrige o PR (sem isto, o `Room` com a passagem não conecta); vale levar para o #1515 | "Remendo 3c: set_configuration mantém o pre-render da criação" |
 | 4 | Os nomes do `totalFreezesDuration` e do `totalPausesDuration` nas estatísticas | Nosso (achado na P1 do app, 02/12/2026); um PR para cima depois | "Remendo 4: os nomes do totalFreezesDuration e do totalPausesDuration" |
 | 5 | O erro da assinatura: o `SubscriptionResponse` do servidor vira o `RoomEvent::TrackSubscriptionFailed`, com o motivo | Nosso (a F3.1 do app, 04/12/2026), como o `handleSubscriptionError` do SDK em JavaScript; um PR para cima depois | "Remendo 5: o SubscriptionResponse vira o TrackSubscriptionFailed" |
+| 6 | O áudio sintético só enquanto toca: a tarefa de 10 ms do `SyntheticAudioDevice` nasce no `StartPlayout` e para no `StopPlayout` (antes, rodava desde o `Init`, para sempre) | Nosso (a F3.13 do app, 14/12/2026); um PR para cima depois (o texto em inglês está na seção 6) | "Remendo 6: o áudio sintético só roda enquanto toca" |
 
 ## 1. O estéreo (PR #1023)
 
@@ -251,3 +252,108 @@ chega com o `SE_TRACK_NOTFOUND`. O app manda o mesmo relatório do Electron.
 
 **Quando sai:** quando o SDK de cima ler o `SubscriptionResponse`. O PR é nosso (pede o OK do dono: é
 público).
+
+## 6. O áudio sintético só enquanto toca
+
+**O problema.** O `SyntheticAudioDevice` (o ADM que o `AdmProxy` usa quando ninguém pediu o áudio da
+plataforma, o caso do app: o som que chega vai para o Rust pelo `NativeAudioStream`) criava no `Init` uma
+tarefa de 10 ms (`RepeatingTaskHandle::Start`) que rodava para sempre e só fazia alguma coisa com o
+`playing_` ligado (o `NeedMorePlayData`, que faz o WebRTC decodificar o som que chega). No Windows, cada
+tarefa com atraso da fila de tarefas do libwebrtc (`rtc_base/task_queue_win.cc`) é também um relógio
+multimídia de uma vez (`timeSetEvent`, que acorda a thread do `winmm.dll`) e um par `timeBeginPeriod(1)` /
+`timeEndPeriod(1)` (o `CurrentTime()` dela). Com a sala conectada e nenhum som tocando, o processo acordava
+~100 vezes por segundo à toa: a F3.10 do app mediu a thread `SyntheticAudioDevice` em 0,37% de um núcleo
+(137 trocas de contexto por segundo) com a janela à vista e 0,58% (229/s) na bandeja, e a do `winmm.dll` em
+0,22% (203/s) e 0,26% (255/s): mais da metade do que o app inteiro gastava parado.
+
+**Quando o WebRTC chama o `StartPlayout` e o `StopPlayout`** (lido no libwebrtc fixado, o `m150_release` do
+`webrtc-sdk/webrtc`, `audio/audio_state.cc`): o `AudioState::AddReceivingStream` (a primeira stream de som
+que chega começa: o `AudioReceiveStreamImpl::Start`, quando o canal de voz passa a receber) chama o
+`StartPlayout` se o ADM não está tocando (`Playing()`), e o `RemoveReceivingStream` chama o `StopPlayout`
+quando a última sai (o canal para de receber, ou a stream é apagada). O `SetPlayout(false)` também para,
+e aí quem puxa o som é o `NullAudioPoller` do próprio `AudioState`. O `AdmProxy` repassa os dois, chama o
+`StartPlayout` de novo quando troca da plataforma para o sintético (o `SwitchPlayoutMode`) e chama o
+`StopPlayout` dos dois ADMs em todo `StopPlayout`. O `timeBeginPeriod` não é de mais ninguém: só o
+`CurrentTime()` da fila de tarefas do Windows chama, a cada tarefa com atraso, e devolve na hora (no
+`webrtc.lib` pré-compilado da tag `webrtc-a545de4`, só o `task_queue_win.obj` importa o `timeBeginPeriod` e
+o `timeSetEvent`).
+
+**O que mudou** (`webrtc-sys/src/synthetic_audio_device.cpp` e o `.h`):
+- o `Init` só cria a fila de tarefas; a tarefa de 10 ms nasce no `StartPlayout` e para no `StopPlayout`;
+- o `StartPlayout` e o `StopPlayout` só agem quando o estado muda (o `playing_`), e então postam na fila de
+  tarefas do próprio ADM o `UpdatePumpTask`, que confere o `playing_` e começa a tarefa (se não houver uma)
+  ou para (`RepeatingTaskHandle::Stop`, que só pode rodar na fila da tarefa: por isso tudo do
+  `audio_task_` acontece nela). Como o `UpdatePumpTask` só olha o estado de agora, qualquer sequência de
+  chamadas deixa no máximo uma tarefa, no estado da última;
+- a tarefa continua conferindo o `playing_` a cada volta: entre o `StopPlayout` e o `UpdatePumpTask` que a
+  para, uma volta pode acontecer, e não faz nada;
+- o `Terminate` apaga a fila (o `TaskQueueBase::Delete` garante que nenhuma tarefa está rodando nem vai
+  começar), o que leva a tarefa junto, e solta o `audio_task_`: nada sobra depois do fim, e um `Init` de
+  novo (com o `playing_` ainda ligado) começa outra;
+- o `audio_transport_` começa `nullptr` (antes, sem valor) e a tarefa confere antes de chamar.
+
+O tempo de cada volta não muda: o mesmo `RepeatingTaskHandle` de 10 ms, que se acerta pelo relógio. A
+primeira volta acontece logo no `StartPlayout` (antes, numa fase qualquer da tarefa que já rodava).
+
+**Os testes:** os de unidade do `webrtc-sys`, do `libwebrtc` e do `livekit` passam no Windows (189: 25, 65
+e 99, com `cargo test -p webrtc-sys -p libwebrtc -p livekit --lib -- --test-threads=1`); os do `libwebrtc`
+criam e destroem fábricas e conexões, o `Init` e o `Terminate` do ADM. Um teste próprio do remendo (que a
+tarefa para) pediria olhar as threads de dentro do teste; a prova é a do app, abaixo, que conta as trocas de
+contexto da thread do `SyntheticAudioDevice` em cada passo.
+
+**O que a prova mostrou** (14/12/2026, a régua da F3.9 do app, `app-rust/provas/f39-medidas`, o app
+parado 120 s com a sala conectada e ninguém assistido, o exe de antes e o de agora intercalados, duas vezes
+cada; os números em `provas/f39-medidas/resultados/f313` e no `RESULTADOS-F313.md` do app):
+
+| Parado | Antes | Agora |
+|---|---|---|
+| Na janela: o app (régua de fora, % de um núcleo) | 2,20 e 2,13 | 1,63 e 1,26 |
+| Na janela: a thread `SyntheticAudioDevice` | 0,41 a 0,42%, 143 a 144/s | não acorda |
+| Na janela: a thread do `winmm.dll` | 0,23 a 0,26%, 202 a 203/s | nem existe |
+| Na janela: as trocas de contexto do processo | 859 a 864/s | 507 a 515/s |
+| Na bandeja: o app | 2,29 e 1,65 | 0,99 e 0,97 |
+| Na bandeja: `SyntheticAudioDevice` | 0,58 a 0,59%, 219 a 235/s | não acorda |
+| Na bandeja: `winmm.dll` | 0,27 a 0,30%, 248 a 257/s | nem existe |
+| Na bandeja: as trocas de contexto | 789 a 823/s | 322 a 325/s |
+
+E a sequência que mais importa, no app de verdade (o cenário `som-de-novo` do harness da sala,
+`app-rust/crates/app/testes/sala`, na sala `teste-f37a-som-de-novo`, as threads pelo comando `desenhos` do
+modo de teste, 6 s cada): parado, a thread do SDK com 0 trocas por segundo; assistindo, 143/s, e o som
+chega ao mixer do app (a fila com 18 a 22 ms, nenhuma falta); depois de parar de assistir, 0/s; assistindo
+de novo, 143/s e o som de volta; com duas lives, uma tarefa só (145/s), que continua quando a que tocava
+sai e para quando as duas saem. O mesmo cenário com o exe de antes falha nos 8 passos parados (de 142 a
+159 trocas por segundo na thread do SDK e ~204 na do `winmm.dll`), e passa nos outros 16.
+
+As provas do app que passam pelo SDK, de novo com o remendo: os cenários da sala que escutam (`assistir`,
+`sons`, `duas`, `telas-som` e `telas-dupla`, todos passando), a P1 pelo SDK (`provas/p1-passagem`: 3.585
+quadros em 60 s, 0 buracos, os pedidos de quadro-chave em 99 e 101 ms) e a P4 (`provas/p4-rede`: 0 portas TCP
+escutando, o direto e o ICE-TCP com vídeo; o relay não rodou, sem a chave dele neste PC).
+
+**Como refazer sobre uma base nova:** `git cherry-pick` deste commit. Ele só entra em conflito se o
+`synthetic_audio_device.cpp` mudar em cima (o `AdmProxy` e o `SyntheticAudioDevice` são do SDK, não do
+libwebrtc). Conferir no `audio/audio_state.cc` da versão nova que o `AddReceivingStream` e o
+`RemoveReceivingStream` continuam chamando o `StartPlayout` e o `StopPlayout` do ADM.
+
+**Para cima** (o texto do PR, em inglês):
+
+> **webrtc-sys: run the SyntheticAudioDevice pump only while playing out**
+>
+> `SyntheticAudioDevice` started a 10 ms `RepeatingTask` in `Init()` that ran for the lifetime of the
+> ADM, although it only does work while playout is on (`NeedMorePlayData`). On Windows every delayed task
+> of the WebRTC task queue is also a one-shot multimedia timer (`timeSetEvent`, which wakes the `winmm`
+> timer thread) plus a `timeBeginPeriod(1)`/`timeEndPeriod(1)` pair (`task_queue_win.cc`), so an idle
+> process that has a `Room` connected but no remote audio wakes up ~200 times per second for nothing. We
+> measured 0.6–0.85% of a core for these two threads in an otherwise idle desktop app.
+>
+> This change starts the pumping task in `StartPlayout()` and stops it in `StopPlayout()`. WebRTC calls
+> them when the first remote audio stream starts and when the last one stops
+> (`AudioState::AddReceivingStream`/`RemoveReceivingStream`), and `AdmProxy` forwards them (and calls
+> `StartPlayout()` again when switching back from platform playout). Both only act on a state change and
+> post an idempotent update to the ADM's own task queue, where the `RepeatingTaskHandle` is started and
+> stopped (`Stop()` must run on the task's queue), so repeated calls never leave two tasks running.
+> `Terminate()` deletes the queue, which guarantees no task is running or will run, and resets the handle
+> so a later `Init()` can start a new task. `audio_transport_` is now initialized to `nullptr` and checked.
+>
+> Behavior while playing is unchanged: same 10 ms cadence, same `NeedMorePlayData` call. In an idle
+> desktop app with a room connected, the `SyntheticAudioDevice` and `winmm` threads no longer wake at all (0.65–0.9% of a core and ~350–500 context switches per second less), and the whole
+> process went from ~2.2% to ~1.0–1.5% of a core.

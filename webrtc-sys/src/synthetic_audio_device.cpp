@@ -16,6 +16,9 @@
 
 #include "livekit/synthetic_audio_device.h"
 
+#include "api/task_queue/task_queue_base.h"
+#include "api/units/time_delta.h"
+
 const int kSampleRate = 48000;
 const int kChannels = 2;
 const int kBytesPerSample = kChannels * sizeof(int16_t);
@@ -51,11 +54,65 @@ int32_t SyntheticAudioDevice::Init() {
       env_.task_queue_factory().CreateTaskQueue(
           "SyntheticAudioDevice", webrtc::TaskQueueFactory::Priority::NORMAL);
 
-  audio_task_ =
-      webrtc::RepeatingTaskHandle::Start(audio_queue_.get(), [this]() {
+  // The pumping task only exists while playout is on (StartPlayout until
+  // StopPlayout). Running it from Init woke the process every 10 ms for
+  // nothing while no remote audio was playing: on Windows, each delayed task
+  // of the task queue is also a one-shot multimedia timer (timeSetEvent) and a
+  // timeBeginPeriod/timeEndPeriod pair (task_queue_win.cc).
+  initialized_ = true;
+  if (playing_) {
+    PostPumpUpdateLocked();
+  }
+  return 0;
+}
+
+int32_t SyntheticAudioDevice::Terminate() {
+  {
+    webrtc::MutexLock lock(&mutex_);
+    if (!initialized_)
+      return 0;
+
+    initialized_ = false;
+  }
+  // Deleting the queue ensures that no task is running and that none will
+  // start (TaskQueueBase::Delete): the pumping task, if any, is destroyed with
+  // it, so it never outlives Terminate.
+  audio_queue_ = nullptr;
+  // The queue is gone, so nothing else touches the handle: drop it, or a later
+  // Init would see a task that no longer exists as still running.
+  audio_task_ = webrtc::RepeatingTaskHandle();
+  return 0;
+}
+
+void SyntheticAudioDevice::PostPumpUpdateLocked() {
+  if (!initialized_ || !audio_queue_)
+    return;
+  audio_queue_->PostTask([this]() { UpdatePumpTask(); });
+}
+
+void SyntheticAudioDevice::UpdatePumpTask() {
+  bool playing;
+  {
+    webrtc::MutexLock lock(&mutex_);
+    playing = playing_;
+  }
+
+  if (!playing) {
+    // Stop() must run on the queue the task runs on, which is this one.
+    audio_task_.Stop();
+    return;
+  }
+
+  if (audio_task_.Running())
+    return;
+
+  audio_task_ = webrtc::RepeatingTaskHandle::Start(
+      webrtc::TaskQueueBase::Current(), [this]() {
         webrtc::MutexLock lock(&mutex_);
 
-        if (playing_) {
+        // Between StopPlayout and the queued UpdatePumpTask that stops this
+        // task, a tick may still fire: it does nothing.
+        if (playing_ && audio_transport_) {
           int64_t elapsed_time_ms = -1;
           int64_t ntp_time_ms = -1;
           size_t n_samples_out = 0;
@@ -70,21 +127,6 @@ int32_t SyntheticAudioDevice::Init() {
 
         return webrtc::TimeDelta::Millis(10);
       });
-
-  initialized_ = true;
-  return 0;
-}
-
-int32_t SyntheticAudioDevice::Terminate() {
-  {
-    webrtc::MutexLock lock(&mutex_);
-    if (!initialized_)
-      return 0;
-
-    initialized_ = false;
-  }
-  audio_queue_ = nullptr;
-  return 0;
 }
 
 bool SyntheticAudioDevice::Initialized() const {
@@ -153,15 +195,26 @@ bool SyntheticAudioDevice::RecordingIsInitialized() const {
   return false;
 }
 
+// WebRTC calls StartPlayout when the first remote audio stream starts and
+// StopPlayout when the last one stops (AudioState::AddReceivingStream and
+// RemoveReceivingStream); AdmProxy also calls them when it switches between
+// synthetic and platform playout, and StopPlayout on every stop. Only a
+// change of state posts an update, and the update itself is idempotent.
 int32_t SyntheticAudioDevice::StartPlayout() {
   webrtc::MutexLock lock(&mutex_);
+  if (playing_)
+    return 0;
   playing_ = true;
+  PostPumpUpdateLocked();
   return 0;
 }
 
 int32_t SyntheticAudioDevice::StopPlayout() {
   webrtc::MutexLock lock(&mutex_);
+  if (!playing_)
+    return 0;
   playing_ = false;
+  PostPumpUpdateLocked();
   return 0;
 }
 
