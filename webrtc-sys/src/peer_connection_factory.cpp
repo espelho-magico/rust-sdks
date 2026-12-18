@@ -16,7 +16,9 @@
 
 #include "livekit/peer_connection_factory.h"
 
+#include <cstdlib>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -86,6 +88,52 @@ class EnableWarpFieldTrials final : public webrtc::FieldTrialsView {
   }
 };
 
+// Espelho Mágico: the loss-based bandwidth estimate Chrome ships (the values Chrome M137 forced through a
+// field trial and that became libwebrtc's defaults in M138). With this libwebrtc's defaults, 10% random
+// loss on a home Wi-Fi caps the estimate at ~1.5 Mbps (75 kbps / (loss - 5%)) even when the link carries
+// much more, and 1080p screen shares turn to mush. With these values the estimate never goes below what
+// actually reaches the server (LowerBoundByAckedRateFactor), and the loss cap is a third higher
+// (100 kbps). Real congestion still pulls it down: what reaches the server is the bottleneck rate.
+// ESPELHO_BWE_PERDA replaces the value for tests; "padrao" turns it off (this libwebrtc's defaults).
+constexpr char kLossBasedBweV2Value[] =
+    "Enabled:true,InstantUpperBoundBwBalance:100kbps,InherentLossUpperBoundBwBalance:100kbps,"
+    "LossThresholdOfHighBandwidthPreference:0.2,UseByteLossRate:true,ObservationWindowSize:15,"
+    "BwRampupUpperBoundFactor:1.5,BwRampupUpperBoundInHoldFactor:1.2,BwRampupUpperBoundHoldThreshold:1.3,"
+    "BoundBestCandidate:true,UseInStartPhase:true,LowerBoundByAckedRateFactor:1.0,HoldDurationFactor:2.0,"
+    "PaddingDuration:2000ms";
+
+class LossBasedBweFieldTrials final : public webrtc::FieldTrialsView {
+ public:
+  explicit LossBasedBweFieldTrials(std::string value) : value_(std::move(value)) {}
+
+  std::string Lookup(absl::string_view key) const override {
+    return key == "WebRTC-Bwe-LossBasedBweV2" ? value_ : "";
+  }
+
+  std::unique_ptr<webrtc::FieldTrialsView> CreateCopy() const override {
+    return std::make_unique<LossBasedBweFieldTrials>(value_);
+  }
+
+ private:
+  std::string value_;
+};
+
+std::unique_ptr<webrtc::FieldTrialsView> MakeLossBasedBweFieldTrials() {
+  std::string value = kLossBasedBweV2Value;
+#ifdef _WIN32
+  char* env = nullptr;
+  size_t len = 0;
+  if (_dupenv_s(&env, &len, "ESPELHO_BWE_PERDA") == 0 && env) {
+    if (*env) value = env;
+    free(env);
+  }
+#else
+  if (const char* env = std::getenv("ESPELHO_BWE_PERDA"); env && *env) value = env;
+#endif
+  if (value == "padrao") return nullptr;
+  return std::make_unique<LossBasedBweFieldTrials>(std::move(value));
+}
+
 // An Environment accepts a single FieldTrialsView, so to enable several
 // independent trial groups (e.g. zero-playout-delay AND WARP) we combine their
 // views into one: Lookup delegates to each sub-view and returns the first
@@ -129,6 +177,9 @@ webrtc::Environment CreateEnvironment(bool zero_playout_delay,
   }
   if (enable_warp) {
     views.push_back(std::make_unique<EnableWarpFieldTrials>());
+  }
+  if (auto loss_based_bwe = MakeLossBasedBweFieldTrials()) {
+    views.push_back(std::move(loss_based_bwe));
   }
 
   if (views.empty()) {
