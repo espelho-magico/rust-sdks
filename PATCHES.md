@@ -21,6 +21,7 @@ O código dos remendos fica em inglês, como o resto do repositório, para volta
 | 4 | Os nomes do `totalFreezesDuration` e do `totalPausesDuration` nas estatísticas | Nosso (achado na P1 do app, 02/12/2026); um PR para cima depois | "Remendo 4: os nomes do totalFreezesDuration e do totalPausesDuration" |
 | 5 | O erro da assinatura: o `SubscriptionResponse` do servidor vira o `RoomEvent::TrackSubscriptionFailed`, com o motivo | Nosso (a F3.1 do app, 04/12/2026), como o `handleSubscriptionError` do SDK em JavaScript; um PR para cima depois | "Remendo 5: o SubscriptionResponse vira o TrackSubscriptionFailed" |
 | 6 | O áudio sintético só enquanto toca: a tarefa de 10 ms do `SyntheticAudioDevice` nasce no `StartPlayout` e para no `StopPlayout` (antes, rodava desde o `Init`, para sempre) | Nosso (a F3.13 do app, 14/12/2026); um PR para cima depois (o texto em inglês está na seção 6) | "Remendo 6: o áudio sintético só roda enquanto toca" |
+| 7 | A estimativa por perda separa o ruído do Wi-Fi da internet cheia: o `WebRTC-Bwe-LossBasedBweV2` com os valores do Chrome e os tetos pela perda contando só o que passa de 8% | Nosso (18/12/2026, feito primeiro para o motor do Electron, no ramo `espelho-ffi-0.13.3`); o Chrome usa a mesma base desde o M137 | "Remendo 7: a perda do Wi-Fi não derruba a estimativa" |
 
 ## 1. O estéreo (PR #1023)
 
@@ -357,3 +358,33 @@ libwebrtc). Conferir no `audio/audio_state.cc` da versão nova que o `AddReceivi
 > Behavior while playing is unchanged: same 10 ms cadence, same `NeedMorePlayData` call. In an idle
 > desktop app with a room connected, the `SyntheticAudioDevice` and `winmm` threads no longer wake at all (0.65–0.9% of a core and ~350–500 context switches per second less), and the whole
 > process went from ~2.2% to ~1.0–1.5% of a core.
+
+## 7. A perda do Wi-Fi não derruba a estimativa
+
+**O problema.** Com o padrão deste libwebrtc (`webrtc-a545de4`), a estimativa por perda (`LossBasedBweV2`)
+trata toda perda acima de 5% como internet cheia: o teto fica em 75 kbps / (perda − 5%). Com 10% de perda
+aleatória, como num Wi-Fi ruim, a estimativa fica presa em ~1,4 Mbps, mesmo com a internet dando muito mais,
+e a live em 1080p vira borrão. Aconteceu de verdade com o u4nted em 18/12/2026 (perda de 10% a 50% no envio).
+
+**O que mudou** (`webrtc-sys/src/peer_connection_factory.cpp`): mais uma visão no `CompositeFieldTrials`,
+com o `WebRTC-Bwe-LossBasedBweV2`:
+- os valores que o Chrome força desde o M137 (e que viraram o padrão no M138): a estimativa nunca fica abaixo
+  do que chega ao servidor (`LowerBoundByAckedRateFactor:1.0`);
+- mais `InstantUpperBoundLossOffset:0.08,InherentLossUpperBoundOffset:0.08`: os tetos pela perda só contam
+  a perda acima de 8%.
+
+A variável `ESPELHO_BWE_PERDA` troca o valor nos testes; `padrao` desliga o remendo.
+
+**A prova** (no motor do Electron, com este remendo no livekit-ffi 0.13.3 do SDK C++; 1080p30, servidor de
+verdade, `tc` só no fluxo do motor; o `teste/perda.mjs` do motor refaz). O enviado em média:
+
+| Rede | Padrão | Valores do Chrome | Com o remendo |
+|---|---|---|---|
+| 10% de perda aleatória | 1,16 Mbps | 1,18 | 2,29 |
+| Limitador de 3 Mbps, sem fila | 2,42 | | 2,43 |
+| Fila de 3 Mbps (60 pacotes) | 2,50 | | 2,48 |
+| A mesma fila com 3% de perda | 2,33 | | 2,30 |
+
+A internet cheia de verdade continua baixando a estimativa. Ao subir a base para um libwebrtc do M138 ou
+mais novo, os valores do Chrome já são o padrão: fica só o par de offsets, e a tabela tem de ser medida de
+novo.
