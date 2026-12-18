@@ -88,19 +88,21 @@ class EnableWarpFieldTrials final : public webrtc::FieldTrialsView {
   }
 };
 
-// Espelho Mágico: the loss-based bandwidth estimate Chrome ships (the values Chrome M137 forced through a
-// field trial and that became libwebrtc's defaults in M138). With this libwebrtc's defaults, 10% random
-// loss on a home Wi-Fi caps the estimate at ~1.5 Mbps (75 kbps / (loss - 5%)) even when the link carries
-// much more, and 1080p screen shares turn to mush. With these values the estimate never goes below what
-// actually reaches the server (LowerBoundByAckedRateFactor), and the loss cap is a third higher
-// (100 kbps). Real congestion still pulls it down: what reaches the server is the bottleneck rate.
+// Espelho Mágico: a loss-based bandwidth estimate that tells Wi-Fi noise from congestion. Starts from the
+// values Chrome M137 forced through a field trial (they became libwebrtc's defaults in M138): the estimate
+// never goes below what actually reaches the server (LowerBoundByAckedRateFactor) and the loss caps get a
+// 100 kbps balance. On top of that, the loss caps only count the loss above 8% (the two offsets), so the
+// random loss of a home Wi-Fi is not read as a full link.
+// Measured on the motor (1080p30 screen share, real server, loss applied with tc to this stream only):
+//   10% random loss: this libwebrtc's defaults sent 1.16 Mbps, the Chrome values 1.18, these 2.29.
+//   3 Mbps policer (no queue): 2.42 vs 2.43 Mbps, no extra loss: real congestion still pulls it down.
 // ESPELHO_BWE_PERDA replaces the value for tests; "padrao" turns it off (this libwebrtc's defaults).
 constexpr char kLossBasedBweV2Value[] =
     "Enabled:true,InstantUpperBoundBwBalance:100kbps,InherentLossUpperBoundBwBalance:100kbps,"
     "LossThresholdOfHighBandwidthPreference:0.2,UseByteLossRate:true,ObservationWindowSize:15,"
     "BwRampupUpperBoundFactor:1.5,BwRampupUpperBoundInHoldFactor:1.2,BwRampupUpperBoundHoldThreshold:1.3,"
     "BoundBestCandidate:true,UseInStartPhase:true,LowerBoundByAckedRateFactor:1.0,HoldDurationFactor:2.0,"
-    "PaddingDuration:2000ms";
+    "PaddingDuration:2000ms,InstantUpperBoundLossOffset:0.08,InherentLossUpperBoundOffset:0.08";
 
 class LossBasedBweFieldTrials final : public webrtc::FieldTrialsView {
  public:
