@@ -2262,6 +2262,15 @@ impl SessionInner {
             };
             let is_screen_share = options.source == TrackSource::Screenshare;
             publisher_pc.set_max_send_bitrate_bps(ultimate_bps, is_screen_share).await;
+            publisher_pc.set_start_bitrate_cap_kbps(crate::espelho::inicio_kbps(options)).await;
+            // Espelho Mágico: o teto da conexão, que as sondas usam. Vale para a conexão inteira: com mais de um
+            // vídeo já codificado publicado, o do último (o motor publica um só).
+            if let Some(max) = crate::espelho::teto_da_conexao_bps(options, ultimate_bps) {
+                let settings = BitrateSettings { max_bitrate_bps: Some(max), ..Default::default() };
+                if let Err(e) = publisher_pc.peer_connection().set_bitrate(settings) {
+                    log::warn!("Espelho: o teto da conexão não foi aceito: {e}");
+                }
+            }
         }
 
         let is_simulcast = encodings.len() > 1;

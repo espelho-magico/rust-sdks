@@ -40,6 +40,8 @@ struct TransportInner {
     // Whether the target above belongs to a screen share, which is exempt from the
     // start bitrate cap.
     max_send_bitrate_is_screen_share: bool,
+    // Espelho Mágico: caps the start bitrate of a pre-encoded screen share (see `espelho.rs`).
+    start_bitrate_cap_kbps: Option<u32>,
     // How long this peer connection took to set up, set once the initial connect succeeds.
     // `compute_start_bitrate_kbps` lowers the hint for slow connections.
     connection_setup_time: Option<Duration>,
@@ -92,6 +94,7 @@ impl PeerTransport {
                 single_pc_mode,
                 max_send_bitrate_bps: None,
                 max_send_bitrate_is_screen_share: false,
+                start_bitrate_cap_kbps: None,
                 connection_setup_time: None,
                 start_bitrate_applied: false,
                 pending_initial_offer: None,
@@ -258,6 +261,11 @@ impl PeerTransport {
         let mut inner = self.inner.lock().await;
         inner.max_send_bitrate_bps = bps;
         inner.max_send_bitrate_is_screen_share = is_screen_share;
+    }
+
+    /// Espelho Mágico: the highest start bitrate of a pre-encoded track, in kbps.
+    pub async fn set_start_bitrate_cap_kbps(&self, cap: Option<u32>) {
+        self.inner.lock().await.start_bitrate_cap_kbps = cap;
     }
 
     /// Maximum x-google-start-bitrate (kbps).
@@ -609,7 +617,9 @@ impl PeerTransport {
                 inner.max_send_bitrate_bps,
                 inner.max_send_bitrate_is_screen_share,
                 inner.connection_setup_time,
-            ) {
+            )
+            .map(|kbps| kbps.min(inner.start_bitrate_cap_kbps.unwrap_or(u32::MAX)))
+            {
                 log::info!(
                     "Applying x-google-start-bitrate={} kbps (target_bps={:?}, connection_setup_ms={:?})",
                     start_kbps,

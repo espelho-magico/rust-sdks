@@ -128,6 +128,12 @@ void PeerConnection::set_bitrate(BitrateSettings settings) const {
   }
 }
 
+void PeerConnection::allow_probe_without_media() const {
+  webrtc::BandwidthEstimationSettings settings;
+  settings.allow_probe_without_media = true;
+  peer_connection_->ReconfigureBandwidthEstimation(settings);
+}
+
 void PeerConnection::create_offer(
     RtcOfferAnswerOptions options,
     rust::Box<PeerContext> ctx,

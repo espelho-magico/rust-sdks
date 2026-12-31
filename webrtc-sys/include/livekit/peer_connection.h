@@ -59,6 +59,9 @@ class PeerConnection : webrtc::PeerConnectionObserver {
 
   void set_bitrate(BitrateSettings settings) const;
 
+  // Espelho Mágico: BandwidthEstimationSettings::allow_probe_without_media.
+  void allow_probe_without_media() const;
+
   void create_offer(
       RtcOfferAnswerOptions options,
       rust::Box<PeerContext> ctx,

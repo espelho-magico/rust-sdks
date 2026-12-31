@@ -98,6 +98,10 @@ pub(crate) fn prepare_publish(
 
             encodings = video_send_encodings
                 .unwrap_or_else(|| compute_video_encodings(req.width, req.height, options));
+            // Espelho Mágico: o piso da estimativa, com uma camada só já codificada.
+            if let [encoding] = encodings.as_mut_slice() {
+                encoding.min_bitrate = crate::espelho::piso_bps(options);
+            }
             req.layers = video_layers_from_encodings(req.width, req.height, &encodings);
 
             // Populate simulcast_codecs so the server knows this track has

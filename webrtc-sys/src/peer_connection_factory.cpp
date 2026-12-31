@@ -167,6 +167,16 @@ std::unique_ptr<webrtc::FieldTrialsView> MakeEspelhoFieldTrials() {
     a.emplace_back(extra.substr(i, meio - i), extra.substr(meio + 1, fim - meio - 1));
     i = fim + 1;
   }
+  // A sondagem com a live mandando pouco. Vai junto com o teto da conexão (rtc_session.rs): sem ele as sondas
+  // param em 5 Mbps e podem baixar uma estimativa boa.
+  if (espelho::Ligado("ESPELHO_SONDA")) {
+    a.emplace_back("WebRTC-VideoRateControl", "alr_probing:true");
+    a.emplace_back("WebRTC-Bwe-ProbingConfiguration",
+                   "skip_if_est_larger_than_fraction_of_max:0.99");
+  }
+  // A sonda de recuperação depois de uma queda grande, também com a live mandando muito.
+  if (espelho::Ligado("ESPELHO_RECUPERACAO"))
+    a.emplace_back("WebRTC-BweRapidRecoveryExperiment", "Enabled");
   // A janela de congestionamento baixa a taxa pedida, em vez de jogar quadros fora (DropFrame).
   if (espelho::Ligado("ESPELHO_JANELA"))
     a.emplace_back("WebRTC-CongestionWindow", "QueueSize:350,MinBitrate:30000,DropFrame:false");
@@ -318,6 +328,8 @@ std::shared_ptr<PeerConnection> PeerConnectionFactory::create_peer_connection(
     throw BridgeException(serialize_error(to_error(webrtc::RTCError(
         webrtc::RTCErrorType::INTERNAL_ERROR, "failed to initialize pc"))));
   }
+  // Espelho Mágico, só para os testes: sondar nos primeiros segundos sem esperar um pacote de mídia.
+  if (espelho::Variavel("ESPELHO_SONDA_SEM_MIDIA") == "1") pc->allow_probe_without_media();
 
   return pc;
 }
