@@ -138,7 +138,10 @@ std::shared_ptr<NativeVideoSink> new_native_video_sink(
 
 VideoTrackSource::InternalSource::InternalSource(
     const VideoResolution& resolution, bool is_screencast)
-    : webrtc::AdaptedVideoTrackSource(4), resolution_(resolution), is_screencast_(is_screencast) {}
+    : webrtc::AdaptedVideoTrackSource(4), resolution_(resolution), is_screencast_(is_screencast) {
+  // Espelho Mágico: ESPELHO_ENTREGA=padrao volta à entrega do LiveKit, para os testes.
+  if (espelho::Ligado("ESPELHO_ENTREGA")) delivery_ = std::make_shared<espelho::Entrega>();
+}
 
 VideoTrackSource::InternalSource::~InternalSource() {}
 
@@ -167,6 +170,13 @@ VideoResolution VideoTrackSource::InternalSource::video_resolution() const {
 bool VideoTrackSource::InternalSource::on_captured_frame(
     const webrtc::VideoFrame& frame,
     const FrameMetadata& frame_metadata) {
+  // Espelho Mágico: um quadro já codificado só entra na fila do WebRTC depois de o anterior sair dela (veja
+  // espelho::Entrega). Quase sempre ele já saiu. Com a fila parada (o processador cheio), desiste em 200 ms:
+  // perder um quadro custa até 1 s de imagem. Fora do mutex_.
+  if (delivery_ && livekit::EncodedVideoFrameBuffer::FromNative(
+                       frame.video_frame_buffer().get()))
+    delivery_->Esperar(std::chrono::milliseconds(200));
+
   webrtc::MutexLock lock(&mutex_);
 
   int64_t aligned_timestamp_us = timestamp_aligner_.TranslateTimestamp(
@@ -202,6 +212,16 @@ bool VideoTrackSource::InternalSource::on_captured_frame(
     // Numbered under `mutex_`, which also serializes OnFrame, so the
     // pass-through encoder sees the numbers in delivery order.
     encoded->set_stream_position(this, encoded_sequence_number_++);
+    if (delivery_) {
+      // Espelho Mágico: dois quadros seguidos ficam a pelo menos 1 ms um do outro. O TimestampAligner não
+      // garante isso com dois no mesmo milissegundo ("too short translated timestamp interval"), e o WebRTC
+      // joga fora o segundo ("Same/old NTP timestamp"). O carimbo pode passar da hora de agora por uns
+      // poucos ms, no meio de uma rajada: o WebRTC aceita (só acerta a cópia dele).
+      aligned_timestamp_us =
+          std::max(aligned_timestamp_us, last_encoded_timestamp_us_ + 1000);
+      last_encoded_timestamp_us_ = aligned_timestamp_us;
+      encoded->set_delivery(delivery_);
+    }
     if (packet_trailer_handler_) {
       packet_trailer_handler_->emit_publish_timing(
           VideoPublishTimingStage::EncoderUpload,

@@ -20,9 +20,11 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <utility>
 
 #include "api/video/encoded_image.h"
 #include "api/video/video_frame_buffer.h"
+#include "livekit/espelho.h"
 
 namespace livekit {
 
@@ -72,7 +74,10 @@ class EncodedVideoFrameBuffer : public webrtc::VideoFrameBuffer {
       webrtc::scoped_refptr<webrtc::EncodedImageBuffer> payload,
       std::shared_ptr<std::atomic<bool>> keyframe_request_flag = nullptr,
       std::shared_ptr<EncodedRateControlState> rate_control_state = nullptr);
-  ~EncodedVideoFrameBuffer() override = default;
+  // Dropped by WebRTC before the encoder, if `left_queue` was never called.
+  ~EncodedVideoFrameBuffer() override {
+    if (delivery_ && !left_queue_) delivery_->Saiu(sequence_number_, true);
+  }
 
   Type type() const override;
   int width() const override;
@@ -108,6 +113,18 @@ class EncodedVideoFrameBuffer : public webrtc::VideoFrameBuffer {
     sequence_number_ = sequence_number;
   }
 
+  // Espelho Mágico: counts this frame as in WebRTC's encoder queue until the
+  // pass-through encoder takes it (`left_queue`) or WebRTC drops it.
+  void set_delivery(std::shared_ptr<livekit_ffi::espelho::Entrega> delivery) {
+    delivery_ = std::move(delivery);
+    delivery_->Entregou(sequence_number_);
+  }
+  void left_queue() {
+    if (delivery_ && !left_queue_.exchange(true))
+      delivery_->Saiu(sequence_number_, false);
+  }
+  livekit_ffi::espelho::Entrega* delivery() const { return delivery_.get(); }
+
   // Asks the capture side to produce a keyframe (e.g. on PLI/FIR).
   void request_keyframe() const;
 
@@ -127,6 +144,8 @@ class EncodedVideoFrameBuffer : public webrtc::VideoFrameBuffer {
   std::shared_ptr<EncodedRateControlState> rate_control_state_;
   const void* stream_id_ = nullptr;
   uint64_t sequence_number_ = 0;
+  std::shared_ptr<livekit_ffi::espelho::Entrega> delivery_;
+  std::atomic<bool> left_queue_{false};
 };
 
 }  // namespace livekit

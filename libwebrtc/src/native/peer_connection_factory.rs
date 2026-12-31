@@ -64,6 +64,12 @@ fn ensure_log_sink() {
                 return;
             };
             let msg = msg.strip_suffix("\r\n").or(msg.strip_suffix('\n')).unwrap_or(&msg);
+            // Espelho Mágico: as linhas nossas saem no alvo "espelho", para o motor mostrar só elas
+            // (RUST_LOG=error,libwebrtc=off,espelho=warn). O resto do libwebrtc fala demais.
+            if let Some(i) = msg.find("Espelho: ") {
+                log::log!(target: "espelho", level, "{}", &msg[i + "Espelho: ".len()..]);
+                return;
+            }
             log::log!(target: "libwebrtc", level, "{}", msg);
         }));
     }

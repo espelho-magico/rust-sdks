@@ -39,6 +39,7 @@
 #include "api/audio_options.h"
 #include "livekit/adm_proxy.h"
 #include "livekit/audio_track.h"
+#include "livekit/espelho.h"
 #include "livekit/peer_connection.h"
 #include "livekit/rtc_error.h"
 #include "livekit/rtp_parameters.h"
@@ -128,19 +129,49 @@ class LossBasedBweFieldTrials final : public webrtc::FieldTrialsView {
 };
 
 std::unique_ptr<webrtc::FieldTrialsView> MakeLossBasedBweFieldTrials() {
-  std::string value = kLossBasedBweV2Value;
-#ifdef _WIN32
-  char* env = nullptr;
-  size_t len = 0;
-  if (_dupenv_s(&env, &len, "ESPELHO_BWE_PERDA") == 0 && env) {
-    if (*env) value = env;
-    free(env);
-  }
-#else
-  if (const char* env = std::getenv("ESPELHO_BWE_PERDA"); env && *env) value = env;
-#endif
+  std::string value = espelho::Variavel("ESPELHO_BWE_PERDA");
+  if (value.empty()) value = kLossBasedBweV2Value;
   if (value == "padrao") return nullptr;
   return std::make_unique<LossBasedBweFieldTrials>(std::move(value));
+}
+
+// Espelho Mágico: os outros ajustes do WebRTC para um vídeo que já chega codificado (o PATCHES.md diz o porquê e
+// as medidas). Uma chave por vista: o CompositeFieldTrials devolve a primeira que achar.
+class EspelhoFieldTrials final : public webrtc::FieldTrialsView {
+ public:
+  using Ajustes = std::vector<std::pair<std::string, std::string>>;
+  explicit EspelhoFieldTrials(Ajustes ajustes) : ajustes_(std::move(ajustes)) {}
+
+  std::string Lookup(absl::string_view key) const override {
+    for (const auto& [chave, valor] : ajustes_)
+      if (key == chave) return valor;
+    return "";
+  }
+
+  std::unique_ptr<webrtc::FieldTrialsView> CreateCopy() const override {
+    return std::make_unique<EspelhoFieldTrials>(ajustes_);
+  }
+
+ private:
+  Ajustes ajustes_;
+};
+
+std::unique_ptr<webrtc::FieldTrialsView> MakeEspelhoFieldTrials() {
+  EspelhoFieldTrials::Ajustes a;
+  // ESPELHO_AJUSTES, só para os testes: "Chave/valor/Chave/valor/", na frente de tudo que está aqui embaixo.
+  const std::string extra = espelho::Variavel("ESPELHO_AJUSTES");
+  for (size_t i = 0; i < extra.size();) {
+    const size_t meio = extra.find('/', i);
+    if (meio == std::string::npos) break;
+    const size_t fim = std::min(extra.find('/', meio + 1), extra.size());
+    a.emplace_back(extra.substr(i, meio - i), extra.substr(meio + 1, fim - meio - 1));
+    i = fim + 1;
+  }
+  // A janela de congestionamento baixa a taxa pedida, em vez de jogar quadros fora (DropFrame).
+  if (espelho::Ligado("ESPELHO_JANELA"))
+    a.emplace_back("WebRTC-CongestionWindow", "QueueSize:350,MinBitrate:30000,DropFrame:false");
+  if (a.empty()) return nullptr;
+  return std::make_unique<EspelhoFieldTrials>(std::move(a));
 }
 
 // An Environment accepts a single FieldTrialsView, so to enable several
@@ -191,6 +222,9 @@ webrtc::Environment CreateEnvironment(bool zero_playout_delay,
   }
   if (auto loss_based_bwe = MakeLossBasedBweFieldTrials()) {
     views.push_back(std::move(loss_based_bwe));
+  }
+  if (auto ajustes = MakeEspelhoFieldTrials()) {
+    views.push_back(std::move(ajustes));
   }
 
   return webrtc::CreateEnvironment(

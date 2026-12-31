@@ -33,12 +33,14 @@
 #include "av1_bitstream.h"
 #include "common_video/h264/h264_common.h"
 #include "livekit/encoded_video_frame_buffer.h"
+#include "livekit/espelho.h"
 #include "media/base/media_constants.h"
 #include "modules/video_coding/include/video_codec_interface.h"
 #include "modules/video_coding/include/video_error_codes.h"
 #include "modules/video_coding/svc/scalable_video_controller_no_layering.h"
 #include "rtc_base/logging.h"
 #include "rtc_base/synchronization/mutex.h"
+#include "rtc_base/time_utils.h"
 
 #ifdef LIVEKIT_TEST
 #include "api/environment/environment_factory.h"
@@ -239,6 +241,7 @@ class PassthroughVideoEncoder final : public VideoEncoder {
           << "PassthroughVideoEncoder frame codec does not match sender codec";
       return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
     }
+    encoded_buffer->left_queue();
     ForwardPendingRateControl(encoded_buffer);
 
     const bool is_keyframe = IsKeyframe(encoded_buffer->frame_type());
@@ -257,12 +260,16 @@ class PassthroughVideoEncoder final : public VideoEncoder {
     }
 
     if (!ContinuesChain(*encoded_buffer, is_keyframe)) {
+      if (gap_count_) gap_held_++;
+      TellChain(encoded_buffer, true);
       encoded_buffer->request_keyframe();
       encoded_image_callback_->OnFrameDropped(frame.rtp_timestamp(),
                                               /*spatial_id=*/0,
                                               /*is_end_of_temporal_unit=*/true);
       return WEBRTC_VIDEO_CODEC_OK;
     }
+
+    TellChain(encoded_buffer, false);
 
     if (encoded_buffer->payload_size() == 0) {
       RTC_LOG(LS_ERROR) << "PassthroughVideoEncoder received an empty frame";
@@ -362,9 +369,12 @@ class PassthroughVideoEncoder final : public VideoEncoder {
   // paused encoder, newer frame queued) and the receiver cannot see that gap,
   // so after a gap hold delta frames until the next keyframe.
   bool ContinuesChain(const EncodedVideoFrameBuffer& buffer, bool is_keyframe) {
-    const bool follows_previous =
-        has_previous_frame_ && buffer.stream_id() == previous_stream_id_ &&
-        buffer.sequence_number() == previous_sequence_number_ + 1;
+    const bool same_stream =
+        has_previous_frame_ && buffer.stream_id() == previous_stream_id_;
+    const uint64_t missing =
+        same_stream ? buffer.sequence_number() - previous_sequence_number_ - 1
+                    : 0;
+    const bool follows_previous = same_stream && missing == 0;
     has_previous_frame_ = true;
     previous_stream_id_ = buffer.stream_id();
     previous_sequence_number_ = buffer.sequence_number();
@@ -375,7 +385,44 @@ class PassthroughVideoEncoder final : public VideoEncoder {
       RTC_LOG(LS_INFO) << "PassthroughVideoEncoder: frame gap before encoder; "
                           "holding delta frames until the next keyframe";
     }
+    ReportGap(buffer, missing, was_intact);
     return chain_intact_;
+  }
+
+  // Espelho Mágico: conta as quebras da cadeia e avisa no log (WARN, no alvo "espelho"; veja o
+  // peer_connection_factory.rs) quantos quadros o WebRTC jogou fora antes daqui, por quê, e quanto tempo a
+  // imagem ficou parada. Uma linha quando a cadeia volta, e no máximo uma a cada 10 s (as outras somam).
+  void ReportGap(const EncodedVideoFrameBuffer& buffer,
+                 uint64_t missing,
+                 bool was_intact) {
+    const int64_t now_us = webrtc::TimeMicros();
+    gap_missing_ += missing;
+    if (was_intact && !chain_intact_) {
+      gap_count_++;
+      gap_since_us_ = now_us;
+    }
+    // Um quadro-chave logo depois do buraco: a cadeia nem chegou a parar.
+    if (missing > 0 && chain_intact_ && was_intact) gap_count_++;
+    if (!was_intact && chain_intact_ && gap_since_us_) {
+      gap_stopped_us_ += now_us - gap_since_us_;
+      gap_since_us_ = 0;
+    }
+    if (!gap_count_ || !chain_intact_ ||
+        (gap_reported_us_ && now_us - gap_reported_us_ < 10'000'000))
+      return;
+    int queued = 0, stopped = 0;
+    if (buffer.delivery()) buffer.delivery()->TirarJogados(&queued, &stopped);
+    RTC_LOG(LS_WARNING) << "Espelho: a cadeia quebrou " << gap_count_
+                        << " vez(es): o WebRTC jogou fora " << gap_missing_
+                        << " quadro(s) antes de enviar (" << queued
+                        << " com um mais novo na fila, " << stopped
+                        << " com o envio parado ou segurado), outros "
+                        << gap_held_ << " esperaram o quadro-chave, "
+                        << gap_stopped_us_ / 1000 << " ms sem imagem nova";
+    gap_reported_us_ = now_us;
+    gap_count_ = gap_held_ = 0;
+    gap_missing_ = 0;
+    gap_stopped_us_ = 0;
   }
 
   void ForwardPendingRateControl(
@@ -387,8 +434,25 @@ class PassthroughVideoEncoder final : public VideoEncoder {
       latest_rate_control_request_.reset();
     }
     if (request.has_value()) {
-      encoded_buffer->set_rate_control_request(request->target_bitrate_bps,
+      last_rate_control_ = *request;
+      encoded_buffer->set_rate_control_request(TargetWithChain(),
                                                request->framerate_fps);
+    }
+  }
+
+  // Espelho Mágico: o pedido de quadro-chave não diz de onde veio, e a mensagem do SDK C++ não tem campo para
+  // isso. O bit 0 da taxa diz: ímpar, a cadeia está quebrada aqui (ninguém recebe imagem até o próximo
+  // quadro-chave); par, o pedido veio de quem assiste. Um bit por segundo a mais não muda taxa nenhuma.
+  uint64_t TargetWithChain() const {
+    return (last_rate_control_.target_bitrate_bps & ~uint64_t{1}) |
+           (told_broken_ ? 1 : 0);
+  }
+  void TellChain(EncodedVideoFrameBuffer* encoded_buffer, bool broken) {
+    if (broken == told_broken_) return;
+    told_broken_ = broken;
+    if (last_rate_control_.target_bitrate_bps > 1) {
+      encoded_buffer->set_rate_control_request(TargetWithChain(),
+                                               last_rate_control_.framerate_fps);
     }
   }
 
@@ -407,6 +471,13 @@ class PassthroughVideoEncoder final : public VideoEncoder {
   bool has_previous_frame_ = false;
   const void* previous_stream_id_ = nullptr;
   uint64_t previous_sequence_number_ = 0;
+  // Espelho Mágico: veja o TellChain.
+  livekit::EncodedRateControlRequest last_rate_control_;
+  bool told_broken_ = false;
+  // Espelho Mágico: veja o ReportGap.
+  int gap_count_ = 0, gap_held_ = 0;
+  uint64_t gap_missing_ = 0;
+  int64_t gap_since_us_ = 0, gap_stopped_us_ = 0, gap_reported_us_ = 0;
 };
 
 }  // namespace

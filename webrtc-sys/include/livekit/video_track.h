@@ -130,6 +130,10 @@ class VideoTrackSource {
         std::make_shared<livekit::EncodedRateControlState>();
     // Numbers encoded frames in delivery order; guarded by `mutex_`.
     uint64_t encoded_sequence_number_ = 0;
+    // Espelho Mágico: the last encoded frame's timestamp, guarded by `mutex_`,
+    // and the one-at-a-time delivery (null: off, see ESPELHO_ENTREGA).
+    int64_t last_encoded_timestamp_us_ = 0;
+    std::shared_ptr<espelho::Entrega> delivery_;
     bool is_screencast_;
   };
 
