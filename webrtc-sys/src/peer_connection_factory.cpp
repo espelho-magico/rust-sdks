@@ -16,7 +16,9 @@
 
 #include "livekit/peer_connection_factory.h"
 
+#include <cstdlib>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -101,6 +103,46 @@ class EnableFlexFecFieldTrials final : public webrtc::FieldTrialsView {
   }
 };
 
+// Espelho Mágico: a loss-based bandwidth estimate that tells Wi-Fi noise from congestion. Since M138 libwebrtc
+// already ships the values Chrome forced (LowerBoundByAckedRateFactor 1.0 and the 100 kbps balance), so only the
+// two offsets are left: the loss caps count the loss above 8% (libwebrtc's default is 5%), and the random loss of
+// a home Wi-Fi is not read as a full link. The other parameters keep this libwebrtc's defaults.
+// ESPELHO_BWE_PERDA replaces the value for tests; "padrao" turns it off (this libwebrtc's defaults).
+constexpr char kLossBasedBweV2Value[] =
+    "Enabled:true,InstantUpperBoundLossOffset:0.08,InherentLossUpperBoundOffset:0.08";
+
+class LossBasedBweFieldTrials final : public webrtc::FieldTrialsView {
+ public:
+  explicit LossBasedBweFieldTrials(std::string value) : value_(std::move(value)) {}
+
+  std::string Lookup(absl::string_view key) const override {
+    return key == "WebRTC-Bwe-LossBasedBweV2" ? value_ : "";
+  }
+
+  std::unique_ptr<webrtc::FieldTrialsView> CreateCopy() const override {
+    return std::make_unique<LossBasedBweFieldTrials>(value_);
+  }
+
+ private:
+  std::string value_;
+};
+
+std::unique_ptr<webrtc::FieldTrialsView> MakeLossBasedBweFieldTrials() {
+  std::string value = kLossBasedBweV2Value;
+#ifdef _WIN32
+  char* env = nullptr;
+  size_t len = 0;
+  if (_dupenv_s(&env, &len, "ESPELHO_BWE_PERDA") == 0 && env) {
+    if (*env) value = env;
+    free(env);
+  }
+#else
+  if (const char* env = std::getenv("ESPELHO_BWE_PERDA"); env && *env) value = env;
+#endif
+  if (value == "padrao") return nullptr;
+  return std::make_unique<LossBasedBweFieldTrials>(std::move(value));
+}
+
 // An Environment accepts a single FieldTrialsView, so to enable several
 // independent trial groups we combine their views into one. Lookup delegates
 // to each sub-view and returns the first non-empty result.
@@ -146,6 +188,9 @@ webrtc::Environment CreateEnvironment(bool zero_playout_delay,
   }
   if (enable_warp) {
     views.push_back(std::make_unique<EnableWarpFieldTrials>());
+  }
+  if (auto loss_based_bwe = MakeLossBasedBweFieldTrials()) {
+    views.push_back(std::move(loss_based_bwe));
   }
 
   return webrtc::CreateEnvironment(
